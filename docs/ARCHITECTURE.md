@@ -106,7 +106,7 @@ BIMAP/
 │   ├── ARCHITECTURE.md      # This file
 │   ├── INSTALL.md           # Installation, build, CI, security
 │   ├── CONTRIBUTING.md      # Contribution guide
-│   └── EXTENSIONS.md        # HTML5 extension widget reference
+│   └── EXTENSIONS.md        # Native viewer (panel) reference
 │
 ├── src/bimap/
 │   ├── app.py               # QApplication entry point

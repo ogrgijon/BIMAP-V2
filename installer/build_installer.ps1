@@ -4,7 +4,8 @@
 
 .DESCRIPTION
     Builds a portable single-file EXE and/or an onedir folder for use with
-    Inno Setup. All output lands in installer/dist/.
+    Inno Setup. Release artifacts land in dist/; PyInstaller's onedir output
+    remains in installer/dist/.
 
 .PARAMETER Version
     Version string to embed in the portable filename  (e.g. "2.1.0")
@@ -33,7 +34,7 @@ $ErrorActionPreference = "Stop"
 
 $Root      = Split-Path -Parent $PSScriptRoot    # repo root
 $PyI       = Join-Path $Root ".venv\Scripts\pyinstaller.exe"
-$DistPath  = Join-Path $Root "installer\dist"
+$DistPath  = Join-Path $Root "dist"
 $BuildPath = Join-Path $Root "installer\build"
 
 # ---------------------------------------------------------------------------
@@ -54,7 +55,7 @@ Write-Host "[1/3] Building portable BIMAP.exe (onefile)..." -ForegroundColor Cya
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller portable build failed (exit $LASTEXITCODE)" }
 
 $exeSrc = Join-Path $DistPath "BIMAP.exe"
-$exeDst = Join-Path $Root "BIMAP-v${Version}-windows-x64-portable.exe"
+$exeDst = Join-Path $DistPath "BIMAP-v${Version}-windows-x64-portable.exe"
 Move-Item -Force $exeSrc $exeDst
 Write-Host "    -> $exeDst" -ForegroundColor Green
 
@@ -70,7 +71,7 @@ if (-not $PortableOnly) {
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller onedir build failed (exit $LASTEXITCODE)" }
 
     $zipSrc = Join-Path $DistPath "BIMAP"
-    $zipDst = Join-Path $Root "BIMAP-v${Version}-windows-x64.zip"
+    $zipDst = Join-Path $DistPath "BIMAP-v${Version}-windows-x64.zip"
     Compress-Archive -Path "$zipSrc\*" -DestinationPath $zipDst -Force
     Write-Host "    -> $zipDst" -ForegroundColor Green
 } else {
@@ -103,7 +104,7 @@ if (-not $PortableOnly -and -not $SkipInnoSetup) {
 # ---------------------------------------------------------------------------
 Write-Host ""
 Write-Host "Build complete." -ForegroundColor Green
-Write-Host "  Portable EXE : BIMAP-v${Version}-windows-x64-portable.exe"
+Write-Host "  Portable EXE : dist\BIMAP-v${Version}-windows-x64-portable.exe"
 if (-not $PortableOnly) {
-    Write-Host "  Folder ZIP   : BIMAP-v${Version}-windows-x64.zip"
+    Write-Host "  Folder ZIP   : dist\BIMAP-v${Version}-windows-x64.zip"
 }

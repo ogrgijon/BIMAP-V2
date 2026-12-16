@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import copy
 
-from PyQt6.QtCore import QEvent, QPointF, Qt, QTimer
+from PyQt6.QtCore import QEvent, QPointF, QSize, Qt, QTimer
+from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -28,6 +29,7 @@ from PyQt6.QtWidgets import (
 )
 
 from bimap.config import MAX_ZOOM, MIN_ZOOM, PDF_PAGE_SIZES
+from bimap.engine.legend import legend_swatch_pixmap
 from bimap.i18n import t
 from bimap.models.pdf_layout import PageOrientation, PDFLayout
 from bimap.ui._utils import add_top_right_help_button, show_help_dialog
@@ -52,8 +54,10 @@ class MapComposerDialog(QDialog):
         canvas_widget: QWidget | None = None,
         project_layers: list | None = None,
         project_name: str = "",
+        project=None,
     ) -> None:
         super().__init__(parent)
+        self._project = project          # source of the grouped legend entries
         self._layout = layout
         self._current_zoom = current_zoom
         self._layer_names = layer_names
@@ -183,10 +187,23 @@ class MapComposerDialog(QDialog):
         return tab
 
     def _make_legend_tab(self) -> QWidget:
+        from bimap.engine.legend import build_legend_entries, is_hidden
         tab = QWidget()
         vbox = QVBoxLayout(tab)
         vbox.setContentsMargins(12, 14, 12, 12)
         vbox.setSpacing(8)
+
+        self._legend_entries = (
+            build_legend_entries(self._project) if self._project is not None else []
+        )
+
+        intro = QLabel(t(
+            "The legend is built from what is on your map: zones and lines grouped by "
+            "style, and markers grouped by symbol. Untick an entry to leave it out "
+            "or edit its label to rename it."))
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color:#8a8a8a;")
+        vbox.addWidget(intro)
 
         self._legend_chk = QCheckBox(t("Show legend overlay on output"))
         self._legend_chk.setChecked(self._layout.show_legend)
@@ -198,49 +215,60 @@ class MapComposerDialog(QDialog):
         title_row.addRow(t("Legend Title"), self._legend_title_edit)
         vbox.addLayout(title_row)
 
-        vbox.addWidget(
-            QLabel(t("Zones (uncheck to hide, edit Display Label to rename):"))
-        )
-
-        self._legend_table = QTableWidget(len(self._layer_names), 2)
-        self._legend_table.setHorizontalHeaderLabels([t("Layer"), t("Display Label")])
-        self._legend_table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self._legend_table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.Stretch
-        )
+        self._legend_table = QTableWidget(len(self._legend_entries), 3)
+        self._legend_table.setHorizontalHeaderLabels([t("Show"), t("Display Label"), t("Items")])
+        hh = self._legend_table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self._legend_table.verticalHeader().setVisible(False)
-        self._legend_table.setMaximumHeight(180)
         self._legend_table.setAlternatingRowColors(True)
+        self._legend_table.setIconSize(QSize(34, 20))
 
-        for i, name in enumerate(self._layer_names):
-            chk_item = QTableWidgetItem(name)
-            chk_item.setFlags(
-                Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
-            )
-            chk_item.setCheckState(
-                Qt.CheckState.Unchecked
-                if name in self._layout.legend_hidden_layers
-                else Qt.CheckState.Checked
-            )
-            lbl_item = QTableWidgetItem(
-                self._layout.legend_custom_labels.get(name, name)
-            )
-            self._legend_table.setItem(i, 0, chk_item)
-            self._legend_table.setItem(i, 1, lbl_item)
+        hidden = self._layout.legend_hidden_layers
+        from bimap.engine.legend import entry_label
+        for i, e in enumerate(self._legend_entries):
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            chk.setCheckState(Qt.CheckState.Unchecked if is_hidden(e, hidden)
+                              else Qt.CheckState.Checked)
+            chk.setIcon(QIcon(legend_swatch_pixmap(e, 34, 20)))
+            chk.setData(Qt.ItemDataRole.UserRole, e.key)
+            lbl = QTableWidgetItem(entry_label(e, self._layout.legend_custom_labels))
+            lbl.setData(Qt.ItemDataRole.UserRole + 1, e.label)       # default label
+            cnt = QTableWidgetItem(f"×{e.count}")
+            cnt.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            self._legend_table.setItem(i, 0, chk)
+            self._legend_table.setItem(i, 1, lbl)
+            self._legend_table.setItem(i, 2, cnt)
+        vbox.addWidget(self._legend_table, 1)
 
-        vbox.addWidget(self._legend_table)
+        self._legend_empty = QLabel(t("Nothing to show yet — draw zones or place markers to build a legend."))
+        self._legend_empty.setWordWrap(True)
+        self._legend_empty.setStyleSheet("color:#E65100;")
+        self._legend_empty.setVisible(not self._legend_entries)
+        vbox.addWidget(self._legend_empty)
 
-        def _toggle_legend(checked: bool) -> None:
-            self._legend_title_edit.setEnabled(checked)
-            self._legend_table.setEnabled(checked)
-
-        self._legend_chk.toggled.connect(_toggle_legend)
-        _toggle_legend(self._layout.show_legend)
-
-        vbox.addStretch()
+        # Title and entries stay editable even while the legend is switched off, so
+        # the user can prepare them first; the checkbox only decides if it is drawn.
         return tab
+
+    def _collect_legend(self) -> tuple[list[str], dict[str, str]]:
+        """Hidden entry keys and custom labels (only those that differ from the default)."""
+        hidden: list[str] = []
+        labels: dict[str, str] = {}
+        for i in range(self._legend_table.rowCount()):
+            chk = self._legend_table.item(i, 0)
+            lbl = self._legend_table.item(i, 1)
+            if chk is None:
+                continue
+            key = chk.data(Qt.ItemDataRole.UserRole)
+            if chk.checkState() == Qt.CheckState.Unchecked:
+                hidden.append(key)
+            text = lbl.text().strip() if lbl else ""
+            if text and lbl is not None and text != lbl.data(Qt.ItemDataRole.UserRole + 1):
+                labels[key] = text
+        return hidden, labels
 
     def _make_title_block_tab(self) -> QWidget:
         tab = QWidget()
@@ -507,19 +535,7 @@ class MapComposerDialog(QDialog):
         tmp.capture_zoom = self._zoom_spin.value()
         tmp.show_legend = self._legend_chk.isChecked()
         tmp.legend_title = self._legend_title_edit.text().strip()
-        hidden: list[str] = []
-        labels: dict[str, str] = {}
-        for i in range(self._legend_table.rowCount()):
-            chk = self._legend_table.item(i, 0)
-            lbl = self._legend_table.item(i, 1)
-            if chk:
-                name = chk.text()
-                if chk.checkState() == Qt.CheckState.Unchecked:
-                    hidden.append(name)
-                if lbl and lbl.text() != name:
-                    labels[name] = lbl.text()
-        tmp.legend_hidden_layers = hidden
-        tmp.legend_custom_labels = labels
+        tmp.legend_hidden_layers, tmp.legend_custom_labels = self._collect_legend()
         tmp.tb_enabled = self._tb_enabled_chk.isChecked()
         tmp.tb_project_name = self._tb_project_name_edit.text().strip()
         tmp.tb_description = self._tb_desc_edit.text().strip()
@@ -562,7 +578,7 @@ class MapComposerDialog(QDialog):
         """Draw the architectural title block strip at the bottom of the preview frame."""
         if not tmp.tb_enabled:
             # Title block off — show standalone floating legend instead if requested
-            if tmp.show_legend and self._project_layers:
+            if tmp.show_legend and self._project is not None:
                 self._paint_floating_legend(painter, rect, tmp)
             return
         from PyQt6.QtCore import QRect, QRectF, Qt
@@ -681,12 +697,10 @@ class MapComposerDialog(QDialog):
             )
             painter.restore()
 
-        # Legend column (right) — header band
-        if tmp.show_legend and self._project_layers:
-            layers = [
-                lyr for lyr in self._project_layers
-                if lyr.visible and lyr.name not in tmp.legend_hidden_layers
-            ]
+        # Legend column (right) — header band + shared grouped entries
+        if tmp.show_legend and self._project is not None:
+            from PyQt6.QtCore import QRectF as _QRectF
+            from bimap.engine.legend import draw_entries, legend_for_layout
             hdr_h = max(10, int(tb_h * 0.24))
             painter.save()
             painter.setPen(QPen(Qt.PenStyle.NoPen))
@@ -705,92 +719,18 @@ class MapComposerDialog(QDialog):
                 (tmp.legend_title or "LEGEND").upper(),
             )
             painter.restore()
-
-            swatch_s = max(5, int(tb_h * 0.11))
-            row_gap  = max(1, int(tb_h * 0.03))
-            entry_h  = swatch_s + row_gap
-            avail_h  = tb_h - hdr_h - p * 2
-            max_rows = max(1, avail_h // entry_h)
-            half     = (len(layers) + 1) // 2
-            col2_w   = col_legend // 2
-
-            flbl = QFont("Arial", max(4, int(swatch_s * 0.80)))
-            painter.save()
-            painter.setFont(flbl)
-            for idx, lyr in enumerate(layers):
-                col_idx = (idx // half) if len(layers) > max_rows else 0
-                row_idx = (idx % half)  if len(layers) > max_rows else idx
-                ex = x_legend + p + col_idx * col2_w
-                ey = y0 + hdr_h + p + row_idx * entry_h
-                if ey + swatch_s > y0 + tb_h - 1:
-                    break
-                fill = QColor(lyr.style.fill_color)
-                fill.setAlpha(lyr.style.fill_alpha)
-                painter.setPen(QPen(QColor(lyr.style.border_color), 1))
-                painter.setBrush(QBrush(fill))
-                painter.drawRect(QRect(ex, ey, swatch_s, swatch_s))
-                label = tmp.legend_custom_labels.get(lyr.name, lyr.name)
-                painter.setPen(QColor("#222222"))
-                painter.drawText(
-                    QRectF(ex + swatch_s + 2, ey, col2_w - swatch_s - p, swatch_s),
-                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                    label,
-                )
-            painter.restore()
+            body = _QRectF(x_legend + p, y0 + hdr_h + p, col_legend - p * 2,
+                           tb_h - hdr_h - p * 2)
+            # The preview is ~96 dpi-ish; scale font so rows stay legible.
+            draw_entries(painter, legend_for_layout(self._project, tmp), body, 96, font_mm=2.0)
 
     def _paint_floating_legend(self, painter, rect, tmp: PDFLayout) -> None:
-        """Compact floating legend box — shown when title block is disabled."""
-        from PyQt6.QtCore import QRect, QRectF, Qt
-        from PyQt6.QtGui import QBrush, QColor, QFont, QPen
-
-        layers = [
-            lyr for lyr in self._project_layers
-            if lyr.visible and lyr.name not in tmp.legend_hidden_layers
-        ]
-        if not layers:
-            return
-
-        p        = 6
-        swatch_s = 10
-        entry_h  = swatch_s + 3
-        title_h  = 15
-        box_h    = title_h + p + entry_h * len(layers) + p
-        box_w    = 140
-        x = rect.right() - box_w - p
-        y = rect.top()   + p
-
-        painter.save()
-        painter.setPen(QPen(QColor("#888888"), 1))
-        painter.setBrush(QBrush(QColor(255, 255, 255, 220)))
-        painter.drawRect(QRect(x, y, box_w, box_h))
-
-        fhdr = QFont("Arial", 7)
-        fhdr.setBold(True)
-        painter.setFont(fhdr)
-        painter.setPen(QColor("#111111"))
-        painter.drawText(
-            QRectF(x + p, y + 2, box_w - p * 2, title_h),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            (tmp.legend_title or "Legend").upper(),
-        )
-
-        flbl = QFont("Arial", 6)
-        painter.setFont(flbl)
-        for i, lyr in enumerate(layers):
-            ey = y + title_h + p + i * entry_h
-            fill = QColor(lyr.style.fill_color)
-            fill.setAlpha(lyr.style.fill_alpha)
-            painter.setPen(QPen(QColor(lyr.style.border_color), 1))
-            painter.setBrush(QBrush(fill))
-            painter.drawRect(QRect(x + p, ey, swatch_s, swatch_s))
-            label = tmp.legend_custom_labels.get(lyr.name, lyr.name)
-            painter.setPen(QColor("#222222"))
-            painter.drawText(
-                QRectF(x + p + swatch_s + 3, ey, box_w - p * 2 - swatch_s - 3, swatch_s),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                label,
-            )
-        painter.restore()
+        """Framed legend — shown when the title block is disabled."""
+        from PyQt6.QtCore import QRectF
+        from bimap.engine.legend import draw_legend_box, legend_for_layout
+        draw_legend_box(painter, legend_for_layout(self._project, tmp),
+                        tmp.legend_title or t("Legend"), 96,
+                        QRectF(rect), "tr", margin_mm=1.5, max_w_mm=60)
 
     def _paint_info_box(self, painter, rect, tmp: PDFLayout) -> None:
         from PyQt6.QtCore import QRect
@@ -913,19 +853,8 @@ class MapComposerDialog(QDialog):
 
         self._layout.show_legend = self._legend_chk.isChecked()
         self._layout.legend_title = self._legend_title_edit.text().strip()
-        hidden: list[str] = []
-        labels: dict[str, str] = {}
-        for i in range(self._legend_table.rowCount()):
-            chk = self._legend_table.item(i, 0)
-            lbl = self._legend_table.item(i, 1)
-            if chk:
-                name = chk.text()
-                if chk.checkState() == Qt.CheckState.Unchecked:
-                    hidden.append(name)
-                if lbl and lbl.text() != name:
-                    labels[name] = lbl.text()
-        self._layout.legend_hidden_layers = hidden
-        self._layout.legend_custom_labels = labels
+        self._layout.legend_hidden_layers, self._layout.legend_custom_labels = (
+            self._collect_legend())
 
         self._layout.tb_enabled = self._tb_enabled_chk.isChecked()
         self._layout.tb_project_name = self._tb_project_name_edit.text().strip()

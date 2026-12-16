@@ -38,6 +38,14 @@ SQL source, REST API, or GeoJSON. Configure the source and refresh it to bring
 its data into the project. For field mappings and advanced options, see the
 [full user manual](../MANUAL.md#12-data-sources).
 
+### Show live sensor readings (optional)
+
+To display a real sensor's current value on a marker, and its history chart,
+use **External Data → Add sensors…**. A four-step wizard connects a SQL
+database or REST API to your markers; press **?** inside it for help on each
+step. Right-click a marker → **Sensor history…** to open the chart. See the
+[sensors guide](SENSORS.md) for a five-minute demo.
+
 ## 5. Export and share
 
 1. Save the project with `Ctrl+S`.
@@ -49,5 +57,5 @@ To move a project with its linked local files, use **File → Export Data Backup
 to create a `.bimap.zip`.
 
 > **Safety:** Project files are readable JSON and may contain connection details.
-> HTML/JavaScript extensions run when viewed. Share projects only with people
-> you trust, and do not include production credentials.
+> Share projects only with people you trust, and do not include production
+> credentials.

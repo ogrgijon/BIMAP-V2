@@ -4,7 +4,7 @@ build-backend = "setuptools.backends.legacy:build"
 
 [project]
 name = "bimap"
-version = "2.1.0"
+version = "2.2.0"
 description = "Business Intelligence Map Designer"
 authors = [{ name = "BIMAP Team" }]
 readme = "readme.md"
@@ -35,4 +35,6 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-p no:warnings"
+faulthandler_timeout = 60
+markers = ["network: test that is allowed to reach a real server"]
 qt_default_raising = false

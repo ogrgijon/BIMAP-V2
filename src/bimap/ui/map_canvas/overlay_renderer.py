@@ -29,6 +29,7 @@ except ImportError:
 
 from bimap.engine.tile_math import lat_lon_to_pixel, meters_per_pixel
 from bimap.data.icon_font import icon_entry, icon_font_family, icon_glyph
+from bimap.data.symbol_library import render_symbol
 from bimap.models.annotation import Annotation, AnnotationType
 from bimap.models.data_layer import DataLayer
 from bimap.models.keypoint import Keypoint
@@ -36,6 +37,121 @@ from bimap.models.live_layer import LiveLayer
 from bimap.models.project import Project
 from bimap.models.style import BorderStyle
 from bimap.models.zone import Zone, ZoneType
+
+
+def draw_marker_icon(painter: QPainter, kp: Keypoint, pos: QPointF, size: float) -> None:
+    """Paint the icon of *kp* standing on the anchor point *pos*.
+
+    Symbols, font and file icons fill the square of side ``2 * size`` above the
+    anchor; the built-in shapes are smaller.
+    """
+    color = QColor(kp.icon_color)
+    shadow = QColor(0, 0, 0, 80)
+    icon_val = getattr(kp, "icon", "pin")
+
+    # Built-in technical symbol ("sym:<id>"): vector badge tinted with the
+    # keypoint colour.
+    if render_symbol(painter, icon_val, kp.icon_color,
+                     QRectF(pos.x() - size, pos.y() - size * 2, size * 2, size * 2)):
+        icon_val = "__font_icon_drawn__"
+
+    # Optional Font Awesome icon, with a Unicode fallback when the font
+    # asset is not installed in this build.
+    font_icon = icon_entry(icon_val)
+    if font_icon:
+        family = icon_font_family()
+        painter.setFont(QFont(family or "Segoe UI Symbol", int(size)))
+        painter.setPen(color)
+        painter.drawText(
+            QRectF(pos.x() - size, pos.y() - size * 2, size * 2, size * 2),
+            Qt.AlignmentFlag.AlignCenter,
+            icon_glyph(font_icon),
+        )
+        icon_val = "__font_icon_drawn__"
+
+    # ── Custom file icon (SVG or raster) ─────────────────────────────── #
+    if icon_val == "__font_icon_drawn__":
+        pass
+    elif icon_val and icon_val not in ("pin", "circle", "star", "square", "diamond") \
+            and os.path.isfile(icon_val):
+        rect = QRectF(pos.x() - size, pos.y() - size * 2, size * 2, size * 2)
+        ext = os.path.splitext(icon_val)[1].lower()
+        if ext == ".svg" and _SVG_AVAILABLE:
+            renderer = QSvgRenderer(icon_val)
+            painter.save()
+            renderer.render(painter, rect)
+            painter.restore()
+        else:
+            pix = QPixmap(icon_val)
+            if not pix.isNull():
+                pix = pix.scaled(
+                    int(size * 2), int(size * 2),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                painter.drawPixmap(
+                    int(pos.x() - pix.width() / 2),
+                    int(pos.y() - pix.height()),
+                    pix,
+                )
+
+    # ── Built-in icon shapes ──────────────────────────────────────────── #
+    elif icon_val == "circle":
+        painter.setPen(QPen(shadow, 1))
+        painter.setBrush(QBrush(color))
+        painter.drawEllipse(QRectF(pos.x() - size / 2, pos.y() - size, size, size))
+
+    elif icon_val == "square":
+        painter.setPen(QPen(shadow, 1))
+        painter.setBrush(QBrush(color))
+        painter.drawRect(QRectF(pos.x() - size / 2, pos.y() - size, size, size))
+
+    elif icon_val == "diamond":
+        painter.setPen(QPen(shadow, 1))
+        painter.setBrush(QBrush(color))
+        cx, cy = pos.x(), pos.y() - size * 0.5
+        pts = QPolygonF([
+            QPointF(cx, cy - size * 0.5),
+            QPointF(cx + size * 0.5, cy),
+            QPointF(cx, cy + size * 0.5),
+            QPointF(cx - size * 0.5, cy),
+        ])
+        painter.drawPolygon(pts)
+
+    elif icon_val == "star":
+        painter.setPen(QPen(shadow, 1))
+        painter.setBrush(QBrush(color))
+        cx, cy = pos.x(), pos.y() - size
+        path = QPainterPath()
+        outer, inner = size * 0.5, size * 0.2
+        for i in range(10):
+            angle = math.radians(i * 36 - 90)
+            r = outer if i % 2 == 0 else inner
+            x, y = cx + r * math.cos(angle), cy + r * math.sin(angle)
+            if i == 0:
+                path.moveTo(x, y)
+            else:
+                path.lineTo(x, y)
+        path.closeSubpath()
+        painter.drawPath(path)
+
+    else:  # default: "pin"
+        # Draw pin shape: circle with dot + stem
+        painter.setPen(QPen(shadow, 1))
+        painter.setBrush(QBrush(color))
+        painter.drawEllipse(
+            QRectF(pos.x() - size / 2, pos.y() - size * 1.5, size, size)
+        )
+        painter.setBrush(QBrush(QColor(255, 255, 255, 200)))
+        dot = size * 0.3
+        painter.drawEllipse(
+            QRectF(pos.x() - dot / 2, pos.y() - size * 1.5 + (size - dot) / 2, dot, dot)
+        )
+        painter.setPen(QPen(color, 2))
+        painter.drawLine(
+            QPointF(pos.x(), pos.y() - size * 0.5),
+            QPointF(pos.x(), pos.y())
+        )
 
 
 class OverlayRenderer:
@@ -82,17 +198,22 @@ class OverlayRenderer:
             if moving_type == "zone" and moving_id == str(zone.id):
                 moving_obj = zone
                 continue
-            if zone.visible:
+            if project.is_shown(zone):
                 self._draw_zone(painter, zone, ctx)
                 if selected_type == "zone" and selected_id == str(zone.id):
                     self._draw_selection_zone(painter, zone, ctx)
                 elif ("zone", str(zone.id)) in _multi:
                     self._draw_multi_select_zone(painter, zone, ctx)
+        self._label_rects = []  # marker labels placed this frame (collision check)
+        # The marker being worked on always keeps its label.
+        self._priority_labels = {
+            i for t_, i in ((selected_type, selected_id), (moving_type, moving_id))
+            if t_ == "keypoint" and i}
         for kp in project.keypoints:
             if moving_type == "keypoint" and moving_id == str(kp.id):
                 moving_obj = kp
                 continue
-            if kp.visible:
+            if project.is_shown(kp):
                 self._draw_keypoint(painter, kp, ctx)
                 if selected_type == "keypoint" and selected_id == str(kp.id):
                     self._draw_selection_keypoint(painter, kp, ctx)
@@ -102,7 +223,7 @@ class OverlayRenderer:
             if moving_type == "annotation" and moving_id == str(ann.id):
                 moving_obj = ann
                 continue
-            if ann.visible:
+            if project.is_shown(ann):
                 self._draw_annotation(
                     painter, ann, ctx,
                     selected=(
@@ -775,120 +896,28 @@ class OverlayRenderer:
     def _draw_keypoint(self, painter: QPainter, kp: Keypoint, ctx: tuple) -> None:
         pos = self._to_px(kp.lat, kp.lon, ctx)
         size = kp.icon_size
-        color = QColor(kp.icon_color)
-        shadow = QColor(0, 0, 0, 80)
-        icon_val = getattr(kp, "icon", "pin")
-
-        # Optional Font Awesome icon, with a Unicode fallback when the font
-        # asset is not installed in this build.
-        font_icon = icon_entry(icon_val)
-        if font_icon:
-            family = icon_font_family()
-            painter.setFont(QFont(family or "Segoe UI Symbol", size))
-            painter.setPen(color)
-            painter.drawText(
-                QRectF(pos.x() - size, pos.y() - size * 2, size * 2, size * 2),
-                Qt.AlignmentFlag.AlignCenter,
-                icon_glyph(font_icon),
-            )
-            icon_val = "__font_icon_drawn__"
-
-        # ── Custom file icon (SVG or raster) ─────────────────────────────── #
-        if icon_val == "__font_icon_drawn__":
-            pass
-        elif icon_val and icon_val not in ("pin", "circle", "star", "square", "diamond") \
-                and os.path.isfile(icon_val):
-            rect = QRectF(pos.x() - size, pos.y() - size * 2, size * 2, size * 2)
-            ext = os.path.splitext(icon_val)[1].lower()
-            if ext == ".svg" and _SVG_AVAILABLE:
-                renderer = QSvgRenderer(icon_val)
-                painter.save()
-                renderer.render(painter, rect)
-                painter.restore()
-            else:
-                pix = QPixmap(icon_val)
-                if not pix.isNull():
-                    pix = pix.scaled(
-                        int(size * 2), int(size * 2),
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                    painter.drawPixmap(
-                        int(pos.x() - pix.width() / 2),
-                        int(pos.y() - pix.height()),
-                        pix,
-                    )
-
-        # ── Built-in icon shapes ──────────────────────────────────────────── #
-        elif icon_val == "circle":
-            painter.setPen(QPen(shadow, 1))
-            painter.setBrush(QBrush(color))
-            painter.drawEllipse(QRectF(pos.x() - size / 2, pos.y() - size, size, size))
-
-        elif icon_val == "square":
-            painter.setPen(QPen(shadow, 1))
-            painter.setBrush(QBrush(color))
-            painter.drawRect(QRectF(pos.x() - size / 2, pos.y() - size, size, size))
-
-        elif icon_val == "diamond":
-            painter.setPen(QPen(shadow, 1))
-            painter.setBrush(QBrush(color))
-            cx, cy = pos.x(), pos.y() - size * 0.5
-            pts = QPolygonF([
-                QPointF(cx, cy - size * 0.5),
-                QPointF(cx + size * 0.5, cy),
-                QPointF(cx, cy + size * 0.5),
-                QPointF(cx - size * 0.5, cy),
-            ])
-            painter.drawPolygon(pts)
-
-        elif icon_val == "star":
-            painter.setPen(QPen(shadow, 1))
-            painter.setBrush(QBrush(color))
-            cx, cy = pos.x(), pos.y() - size
-            path = QPainterPath()
-            outer, inner = size * 0.5, size * 0.2
-            for i in range(10):
-                angle = math.radians(i * 36 - 90)
-                r = outer if i % 2 == 0 else inner
-                x, y = cx + r * math.cos(angle), cy + r * math.sin(angle)
-                if i == 0:
-                    path.moveTo(x, y)
-                else:
-                    path.lineTo(x, y)
-            path.closeSubpath()
-            painter.drawPath(path)
-
-        else:  # default: "pin"
-            # Draw pin shape: circle with dot + stem
-            painter.setPen(QPen(shadow, 1))
-            painter.setBrush(QBrush(color))
-            painter.drawEllipse(
-                QRectF(pos.x() - size / 2, pos.y() - size * 1.5, size, size)
-            )
-            painter.setBrush(QBrush(QColor(255, 255, 255, 200)))
-            dot = size * 0.3
-            painter.drawEllipse(
-                QRectF(pos.x() - dot / 2, pos.y() - size * 1.5 + (size - dot) / 2, dot, dot)
-            )
-            painter.setPen(QPen(color, 2))
-            painter.drawLine(
-                QPointF(pos.x(), pos.y() - size * 0.5),
-                QPointF(pos.x(), pos.y())
-            )
+        draw_marker_icon(painter, kp, pos, size)
 
         # Keynote number badge
         if kp.keynote_number is not None:
-            badge_font = QFont("Arial", max(7, size // 2))
+            text = str(kp.keynote_number)
+            badge_font = QFont("Arial")
+            badge_font.setPixelSize(max(8, int(size * (0.9 if len(text) < 3 else 0.65))))
             badge_font.setBold(True)
             painter.setFont(badge_font)
+            fm = QFontMetricsF(badge_font)
+            # Round white-ringed disc in the marker colour so the number reads
+            # on any icon (light SVGs, yellow fills, photos).
+            w = max(size * 1.1, fm.horizontalAdvance(text) + 6)
+            h = size * 1.1
+            badge_rect = QRectF(pos.x() - w / 2, pos.y() - size - h / 2, w, h)
+            painter.save()
+            painter.setPen(QPen(QColor(255, 255, 255), 1.5))
+            painter.setBrush(QBrush(QColor(kp.icon_color).darker(130)))
+            painter.drawRoundedRect(badge_rect, h / 2, h / 2)
             painter.setPen(QColor(255, 255, 255))
-            badge_rect = QRectF(
-                pos.x() - size / 2, pos.y() - size * 1.5, size, size
-            )
-            painter.drawText(badge_rect,
-                             Qt.AlignmentFlag.AlignCenter,
-                             str(kp.keynote_number))
+            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, text)
+            painter.restore()
 
         # Title label below pin
         title = kp.info_card.title
@@ -901,6 +930,15 @@ class OverlayRenderer:
             fm = QFontMetricsF(label_font)
             tw = fm.horizontalAdvance(title)
             bg_rect = QRectF(pos.x() - tw / 2 - 2, pos.y() + 2, tw + 4, fm.height() + 2)
+            # In dense areas keep the first label and drop the ones that
+            # would be drawn on top of it; they reappear when zooming in.
+            placed = getattr(self, "_label_rects", None)
+            if placed is None:
+                placed = self._label_rects = []
+            priority = str(kp.id) in getattr(self, "_priority_labels", ())
+            if not priority and any(bg_rect.intersects(r) for r in placed):
+                return
+            placed.append(bg_rect)
             painter.fillRect(bg_rect, QColor(255, 255, 255, 200))
             painter.drawText(QPointF(pos.x() - tw / 2, pos.y() + fm.ascent() + 2), title)
 
@@ -1101,13 +1139,11 @@ class OverlayRenderer:
             _, _, zoom, _, _ = ctx
             color = QColor(layer.icon_color)
             dot_r = max(2.0, layer.icon_size / 2.0)
-            label_col = layer.label_column or ""
+            label_col = layer.label_column or ("_label" if "_label" in rows[0] else "")
+            shape = getattr(layer, "icon", "circle") or "circle"
             label_base = max(7, layer.icon_size - 3)
             label_font = QFont("Arial", self._zoom_label_size(label_base, zoom))
 
-            fill = QColor(color)
-            fill.setAlpha(60)
-            stroke = QPen(color, 1.5)
             dot_pen = QPen(QColor(0, 0, 0, 80), 1)
 
             # Check if this is the selected layer/feature for highlight
@@ -1121,10 +1157,18 @@ class OverlayRenderer:
             self._feature_shapes[layer.source_id] = []
 
             for row_idx, row in enumerate(rows):
+                if layer.filters and not layer.accepts(row):
+                    continue
                 geom_type: str = row.get("_geom_type", "")
                 coords_json: str | None = row.get("_coordinates")
                 lat_s = row.get("_lat")
                 lon_s = row.get("_lon")
+
+                # Colour may depend on a value of the row (threshold rules)
+                color = QColor(layer.color_for(row))
+                fill = QColor(color)
+                fill.setAlpha(60)
+                stroke = QPen(color, 1.5)
 
                 # Highlight selected feature
                 is_selected = is_selected_layer and row_idx == selected_row_idx
@@ -1146,7 +1190,7 @@ class OverlayRenderer:
                     try:
                         coords = json.loads(coords_json)
                         path = self._draw_data_geom_with_path(
-                            painter, geom_type, coords, color, dot_r, ctx, dot_pen, is_selected
+                            painter, geom_type, coords, color, dot_r, ctx, dot_pen, is_selected, shape
                         )
                         if path and not path.isEmpty():
                             feature_path = path
@@ -1167,11 +1211,7 @@ class OverlayRenderer:
                         else:
                             painter.setPen(dot_pen)
                         painter.setBrush(QBrush(dot_fill))
-                        painter.drawEllipse(QRectF(px.x() - dot_r, px.y() - dot_r,
-                                                   dot_r * 2, dot_r * 2))
-                        # Build path for hit-testing
-                        feature_path.addEllipse(QRectF(px.x() - dot_r, px.y() - dot_r,
-                                                       dot_r * 2, dot_r * 2))
+                        feature_path = self._draw_marker(painter, px, dot_r, shape)
                         drawn = True
                     except (TypeError, ValueError):
                         pass
@@ -1181,25 +1221,56 @@ class OverlayRenderer:
                     self._feature_shapes[layer.source_id].append((row_idx, feature_path))
 
                 # Optional label — only when zoomed in enough to be readable
-                if drawn and label_col and lat_s and lon_s and zoom >= 9:
-                    label_val = str(row.get(label_col, ""))
+                if drawn and layer.show_labels and (label_col or layer.label_template) and lat_s and lon_s and zoom >= 9:
+                    label_val = layer.label_for(row) if layer.label_template else str(row.get(label_col, ""))
                     if label_val:
                         try:
                             px = self._to_px(float(lat_s), float(lon_s), ctx)
                             painter.setFont(label_font)
-                            label_color = color.lighter(140) if is_selected else color
-                            painter.setPen(label_color)
-                            painter.setBrush(Qt.BrushStyle.NoBrush)
+                            width = painter.fontMetrics().horizontalAdvance(label_val) + 8
+                            box = QRectF(px.x() + dot_r + 3, px.y() - 9, width, 18)
+                            # white chip: the value stays readable on any map background
+                            painter.setPen(QPen(color, 1))
+                            painter.setBrush(QColor(255, 255, 255, 235))
+                            painter.drawRoundedRect(box, 4, 4)
+                            painter.setPen(QColor("#1f2937"))
                             painter.drawText(
-                                QRectF(px.x() + dot_r + 2, px.y() - 8, 140, 16),
-                                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                                label_val,
-                            )
+                                box, Qt.AlignmentFlag.AlignCenter, label_val)
                         except (TypeError, ValueError):
                             pass
 
             # Restore painter state after applying layer opacity
             painter.restore()
+
+    @staticmethod
+    def _draw_marker(painter: QPainter, px: QPointF, r: float, shape: str) -> QPainterPath:
+        """Draw one data marker with the current pen/brush; return its outline for hit-testing.
+
+        *shape* is circle/square/diamond/triangle, or any other text (an emoji or a
+        letter) which is drawn on a disc.
+        """
+        path = QPainterPath()
+        x, y = px.x(), px.y()
+        if shape == "square":
+            path.addRect(QRectF(x - r, y - r, 2 * r, 2 * r))
+        elif shape == "diamond":
+            path.addPolygon(QPolygonF([QPointF(x, y - r * 1.3), QPointF(x + r * 1.3, y),
+                                       QPointF(x, y + r * 1.3), QPointF(x - r * 1.3, y)]))
+        elif shape == "triangle":
+            path.addPolygon(QPolygonF([QPointF(x, y - r * 1.2), QPointF(x + r * 1.2, y + r),
+                                       QPointF(x - r * 1.2, y + r)]))
+        else:
+            path.addEllipse(QRectF(x - r, y - r, 2 * r, 2 * r))
+        painter.drawPath(path)
+        if shape not in ("circle", "square", "diamond", "triangle"):
+            font = QFont(painter.font())
+            font.setPixelSize(max(8, int(r * 1.5)))
+            painter.save()
+            painter.setFont(font)
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(QRectF(x - r, y - r, 2 * r, 2 * r), Qt.AlignmentFlag.AlignCenter, shape[:2])
+            painter.restore()
+        return path
 
     def _draw_data_geom_with_path(
         self,
@@ -1211,6 +1282,7 @@ class OverlayRenderer:
         ctx: tuple,
         dot_pen: QPen,
         is_selected: bool = False,
+        shape: str = "circle",
     ) -> QPainterPath:
         """Render a single GeoJSON geometry shape and return its QPainterPath for hit-testing.
 
@@ -1230,9 +1302,7 @@ class OverlayRenderer:
                 else:
                     painter.setPen(dot_pen)
                 painter.setBrush(QBrush(dot_fill))
-                rect = QRectF(px.x() - dot_r, px.y() - dot_r, dot_r * 2, dot_r * 2)
-                painter.drawEllipse(rect)
-                path.addEllipse(rect)
+                path = self._draw_marker(painter, px, dot_r, shape)
             except (TypeError, IndexError, ValueError):
                 pass
 

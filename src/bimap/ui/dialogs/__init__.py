@@ -5,7 +5,7 @@ from bimap.ui.dialogs.delimitation_dialog import DelimitationDialog
 from bimap.ui.dialogs.element_edit_dialog import ElementEditDialog
 from bimap.ui.dialogs.export_dialog import ExportDialog
 from bimap.ui.dialogs.extension_editor_dialog import ExtensionEditorDialog
-from bimap.ui.dialogs.extension_manager_dialog import ExtensionManagerDialog
+from bimap.ui.dialogs.extensions_dialog import ExtensionsDialog
 from bimap.ui.dialogs.extension_viewer_dialog import ExtensionViewerDialog
 from bimap.ui.dialogs.geocode_dialog import GeocodeDialog
 from bimap.ui.dialogs.live_layer_dialog import LiveLayerDialog
@@ -18,7 +18,7 @@ __all__ = [
     "ElementEditDialog",
     "ExportDialog",
     "ExtensionEditorDialog",
-    "ExtensionManagerDialog",
+    "ExtensionsDialog",
     "ExtensionViewerDialog",
     "GeocodeDialog",
     "LiveLayerDialog",

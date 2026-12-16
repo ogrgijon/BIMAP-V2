@@ -83,6 +83,7 @@ Public API
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+from bimap.data.safe_xml import safe_fromstring, safe_parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -256,7 +257,7 @@ class SourcePack:
         """Parse a ``.bsp`` / ``.xml`` file.  Raises ``ValueError`` on error."""
         path = Path(path)
         try:
-            tree = ET.parse(path)
+            tree = safe_parse(path)
         except (ET.ParseError, OSError) as exc:
             raise ValueError(f"Cannot read source pack: {exc}") from exc
         return cls._from_element(tree.getroot())
@@ -265,7 +266,7 @@ class SourcePack:
     def loads(cls, xml_text: str) -> "SourcePack":
         """Parse from an XML string."""
         try:
-            root = ET.fromstring(xml_text)
+            root = safe_fromstring(xml_text)
         except ET.ParseError as exc:
             raise ValueError(f"Invalid source pack XML: {exc}") from exc
         return cls._from_element(root)

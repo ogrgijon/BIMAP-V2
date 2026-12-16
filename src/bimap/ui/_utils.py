@@ -5,11 +5,15 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
     QDialogButtonBox,
+    QGridLayout,
     QHBoxLayout,
+    QLabel,
+    QPushButton,
     QMessageBox,
     QTextBrowser,
     QToolButton,
@@ -131,3 +135,50 @@ def add_top_right_help_button(
     header.addStretch()
     header.addWidget(button)
     layout.insertLayout(0, header)
+
+
+def create_empty_state(
+    icon: str,
+    title: str,
+    hint: str,
+    actions: list[tuple[str, Callable[[], None]]],
+) -> QWidget:
+    """Placeholder for an empty panel: what goes here and how to start."""
+    page = QWidget()
+    layout = QVBoxLayout(page)
+    layout.addStretch()
+    for text, style in (
+        (icon, "font-size: 40px;"),
+        (title, "font-size: 15px; font-weight: bold;"),
+        (hint, "color: #9D9D9D;"),
+    ):
+        label = QLabel(text)
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setWordWrap(True)
+        label.setStyleSheet(style)
+        layout.addWidget(label)
+    for text, callback in actions:
+        button = QPushButton(text)
+        button.setMinimumWidth(220)
+        button.clicked.connect(lambda _checked=False, c=callback: c())
+        layout.addWidget(button, 0, Qt.AlignmentFlag.AlignHCenter)
+    layout.addStretch()
+    return page
+
+
+def compact_row(*buttons: QWidget) -> QHBoxLayout:
+    """Mid-size buttons sharing one row evenly."""
+    row = QHBoxLayout()
+    row.setSpacing(6)
+    for button in buttons:
+        row.addWidget(button, 1)
+    return row
+
+
+def button_grid(*buttons: QWidget, columns: int = 2) -> QGridLayout:
+    """Buttons in equal columns, so long captions are not clipped."""
+    grid = QGridLayout()
+    grid.setSpacing(6)
+    for index, button in enumerate(buttons):
+        grid.addWidget(button, index // columns, index % columns)
+    return grid

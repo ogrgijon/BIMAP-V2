@@ -11,15 +11,14 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QPushButton,
-    QSizePolicy,
-    QToolBar,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from bimap.i18n import t
 from bimap.models.live_layer import LiveLayer
-from bimap.ui._utils import create_help_button, show_help_dialog
+from bimap.ui._utils import compact_row, create_empty_state, show_help_dialog
 
 
 # Status colours
@@ -73,44 +72,24 @@ class LiveLayersPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # Toolbar
-        toolbar = QToolBar()
-        toolbar.setMovable(False)
-        toolbar.setIconSize(toolbar.iconSize().__class__(16, 16))
-
-        self._add_btn = QPushButton(t("add_live_feed"))
+        self._add_btn = QPushButton(t("➕ Add"))
         self._add_btn.setToolTip(t("Add a live data feed"))
-        self._add_btn.setFlat(True)
         self._add_btn.clicked.connect(self.layer_add_requested)
 
-        self._edit_btn = QPushButton(t("edit"))
+        self._edit_btn = QPushButton(t("✏ Edit"))
         self._edit_btn.setToolTip(t("Edit the selected live feed configuration"))
-        self._edit_btn.setFlat(True)
         self._edit_btn.setEnabled(False)
         self._edit_btn.clicked.connect(self._on_edit)
 
-        self._toggle_btn = QPushButton(t("pause"))
+        self._toggle_btn = QPushButton(t("⏸ Pause"))
         self._toggle_btn.setToolTip(t("Pause or resume polling for the selected live feed"))
-        self._toggle_btn.setFlat(True)
         self._toggle_btn.setEnabled(False)
         self._toggle_btn.clicked.connect(self._on_toggle)
 
-        self._remove_btn = QPushButton(t("remove"))
+        self._remove_btn = QPushButton(t("🗑 Remove"))
         self._remove_btn.setToolTip(t("Remove the selected live feed"))
-        self._remove_btn.setFlat(True)
         self._remove_btn.setEnabled(False)
         self._remove_btn.clicked.connect(self._on_remove)
-
-        btn_row = QHBoxLayout()
-        btn_row.setContentsMargins(4, 2, 4, 2)
-        btn_row.setSpacing(4)
-        btn_row.addWidget(self._add_btn)
-        btn_row.addWidget(self._edit_btn)
-        btn_row.addWidget(self._toggle_btn)
-        btn_row.addStretch()
-        btn_row.addWidget(self._remove_btn)
-        btn_row.addWidget(create_help_button(self, self._show_help))
-        root.addLayout(btn_row)
 
         # List
         self._list = QListWidget()
@@ -119,7 +98,21 @@ class LiveLayersPanel(QWidget):
         self._list.itemDoubleClicked.connect(lambda _: self._on_edit())
         self._list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._list.customContextMenuRequested.connect(self._show_context_menu)
-        root.addWidget(self._list)
+
+        self._pages = QStackedWidget()
+        self._pages.addWidget(create_empty_state(
+            "📡", t("No live feeds"),
+            t("Follow vehicles, people or devices that move in real time."),
+            [(t("➕ Add feed"), self.layer_add_requested.emit)],
+        ))
+        filled = QWidget()
+        body = QVBoxLayout(filled)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.addWidget(self._list)
+        body.addWidget(self._add_btn)
+        body.addLayout(compact_row(self._toggle_btn, self._edit_btn, self._remove_btn))
+        self._pages.addWidget(filled)
+        root.addWidget(self._pages)
 
     def _show_help(self) -> None:
         show_help_dialog(self, t("Panel Help"), t("Live Feeds panel help"))
@@ -135,6 +128,8 @@ class LiveLayersPanel(QWidget):
         """Update the status dot for a layer.  status in {live,polling,error,paused}."""
         self._statuses[layer_id] = status
         self._update_row(layer_id)
+        if layer_id == self._current_layer_id():
+            self._on_selection_changed(self._list.currentRow())
 
     def set_count(self, layer_id: str, count: int) -> None:
         """Update the marker-count badge for a layer."""
@@ -151,12 +146,17 @@ class LiveLayersPanel(QWidget):
     # ── Internal helpers ───────────────────────────────────────────────────────
 
     def _rebuild_list(self) -> None:
+        selected = self._current_layer_id()
         self._list.clear()
         for layer in self._layers:
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, layer.id)
             self._list.addItem(item)
             self._update_row_item(item, layer)
+            if layer.id == selected:
+                self._list.setCurrentItem(item)
+        self._pages.setCurrentIndex(1 if self._layers else 0)
+        self._on_selection_changed(self._list.currentRow())
 
     def _update_row(self, layer_id: str) -> None:
         for i in range(self._list.count()):
@@ -191,7 +191,7 @@ class LiveLayersPanel(QWidget):
             lid = self._current_layer_id()
             status = self._statuses.get(lid or "", "paused")
             self._toggle_btn.setText(
-                t("resume") if status == "paused" else t("pause")
+                t("▶ Resume") if status == "paused" else t("⏸ Pause")
             )
 
     def _on_edit(self) -> None:
@@ -215,12 +215,12 @@ class LiveLayersPanel(QWidget):
             return
         lid = item.data(Qt.ItemDataRole.UserRole)
         menu = QMenu(self)
-        menu.addAction(t("edit"), lambda: self.layer_edit_requested.emit(lid))
+        menu.addAction(t("✏ Edit"), lambda: self.layer_edit_requested.emit(lid))
         status = self._statuses.get(lid, "paused")
         if status == "paused":
-            menu.addAction(t("resume"), lambda: self.layer_toggle_requested.emit(lid))
+            menu.addAction(t("▶ Resume"), lambda: self.layer_toggle_requested.emit(lid))
         else:
-            menu.addAction(t("pause"), lambda: self.layer_toggle_requested.emit(lid))
+            menu.addAction(t("⏸ Pause"), lambda: self.layer_toggle_requested.emit(lid))
         menu.addSeparator()
-        menu.addAction(t("remove"), lambda: self.layer_remove_requested.emit(lid))
+        menu.addAction(t("🗑 Remove"), lambda: self.layer_remove_requested.emit(lid))
         menu.exec(self._list.viewport().mapToGlobal(pos))

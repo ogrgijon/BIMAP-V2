@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 from copy import deepcopy
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -118,11 +120,14 @@ class RemoveKeypointCommand(_ProjectCommand):
         super().__init__(project, "Remove keypoint", on_change)
         self._kp_id = kp_id
         self._backup = None
+        self._index = -1
 
     def redo(self) -> None:
-        for k in self._project.keypoints:
+        self._backup = None
+        for i, k in enumerate(self._project.keypoints):
             if k.id == self._kp_id:
                 self._backup = deepcopy(k)
+                self._index = i
                 break
         self._project.keypoints = [k for k in self._project.keypoints if k.id != self._kp_id]
         self._project.mark_modified()
@@ -130,7 +135,9 @@ class RemoveKeypointCommand(_ProjectCommand):
 
     def undo(self) -> None:
         if self._backup:
-            self._project.keypoints.append(deepcopy(self._backup))
+            # Put it back where it was so the draw order is preserved.
+            index = len(self._project.keypoints) if self._index < 0 else self._index
+            self._project.keypoints.insert(index, deepcopy(self._backup))
         self._project.mark_modified()
         self._notify()
 
@@ -237,10 +244,19 @@ class AddDataSourceCommand(_ProjectCommand):
         self._ds = deepcopy(ds)
         self._refresh_manager = refresh_manager
         self._connector = connector
+        self._layer = None  # the map overlay created for this source
 
     def redo(self) -> None:
         self._project.data_sources.append(deepcopy(self._ds))
         self._refresh_manager.register(self._ds, self._connector)
+        sid = str(self._ds.id)
+        if not any(dl.source_id == sid for dl in self._project.data_layers):
+            from bimap.models.data_layer import DataLayer
+            if self._layer is None:
+                self._layer = DataLayer(name=self._ds.name, source_id=sid)
+                if self._ds.connection.get("label_template"):
+                    self._layer.label_column = "_label"
+            self._project.data_layers.append(self._layer)
         self._project.mark_modified()
         self._notify()
 
@@ -250,6 +266,10 @@ class AddDataSourceCommand(_ProjectCommand):
             s for s in self._project.data_sources if str(s.id) != sid
         ]
         self._refresh_manager.unregister(sid)
+        for layer in list(self._project.data_layers):
+            if layer.source_id == sid:
+                self._layer = layer  # keep its styling for redo
+                self._project.data_layers.remove(layer)
         self._project.mark_modified()
         self._notify()
 
@@ -276,10 +296,18 @@ class RemoveDataSourceCommand(_ProjectCommand):
             s for s in self._project.data_sources if str(s.id) != self._source_id
         ]
         self._refresh_manager.unregister(self._source_id)
+        self._layers = [
+            (i, dl) for i, dl in enumerate(self._project.data_layers)
+            if dl.source_id == self._source_id
+        ]
+        for _, layer in self._layers:
+            self._project.data_layers.remove(layer)
         self._project.mark_modified()
         self._notify()
 
     def undo(self) -> None:
+        for index, layer in getattr(self, "_layers", []):
+            self._project.data_layers.insert(index, layer)
         if self._backup:
             restored = deepcopy(self._backup)
             self._project.data_sources.append(restored)
@@ -287,6 +315,42 @@ class RemoveDataSourceCommand(_ProjectCommand):
                 self._refresh_manager.register(restored, self._connector)
         self._project.mark_modified()
         self._notify()
+
+
+class EditDataSourceCommand(_ProjectCommand):
+    """Undo-able replacement of a DataSource, reconnecting it."""
+
+    def __init__(self, project: "Project", new_ds: "DataSource",
+                 refresh_manager: "DataRefreshManager",
+                 connector, on_change=None) -> None:
+        super().__init__(project, f"Edit data source '{new_ds.name}'", on_change)
+        self._sid = str(new_ds.id)
+        self._new = deepcopy(new_ds)
+        self._old = deepcopy(
+            next(s for s in project.data_sources if str(s.id) == self._sid))
+        self._refresh_manager = refresh_manager
+        self._new_connector = connector
+        self._old_connector = refresh_manager._connectors.get(self._sid)
+
+    def _apply(self, ds, previous, connector) -> None:
+        index = next(i for i, s in enumerate(self._project.data_sources)
+                     if str(s.id) == self._sid)
+        self._project.data_sources[index] = deepcopy(ds)
+        self._refresh_manager.unregister(self._sid)
+        if connector is not None:
+            self._refresh_manager.register(self._project.data_sources[index], connector)
+        # A layer that still carries the source name follows the rename.
+        for layer in self._project.data_layers:
+            if layer.source_id == self._sid and layer.name == previous.name:
+                layer.name = ds.name
+        self._project.mark_modified()
+        self._notify()
+
+    def redo(self) -> None:
+        self._apply(self._new, self._old, self._new_connector)
+
+    def undo(self) -> None:
+        self._apply(self._old, self._new, self._old_connector)
 
 
 # ── Batch commands ────────────────────────────────────────────────────────────
@@ -473,3 +537,99 @@ class SetMetadataCommand(_ProjectCommand):
 
     def undo(self) -> None:
         self._apply(self._old_value)
+
+
+# ── Presets / palette ─────────────────────────────────────────────────────────
+
+class SetProjectListsCommand(_ProjectCommand):
+    """Replace one or more top-level project lists in a single undoable step.
+
+    Used by the palette panel (symbol palette, style presets) and when a preset
+    pack adds layers / forms alongside its presets.
+    """
+
+    ALLOWED = ("symbol_palette", "style_presets", "layers", "form_designs",
+               "extension_library")
+
+    def __init__(self, project: "Project", changes: dict, description: str,
+                 on_change=None):
+        super().__init__(project, description, on_change)
+        bad = set(changes) - set(self.ALLOWED)
+        if bad:
+            raise ValueError(f"Unsupported project lists: {sorted(bad)}")
+        self._new = {k: deepcopy(v) for k, v in changes.items()}
+        self._old = {k: deepcopy(getattr(project, k)) for k in changes}
+
+    def _apply(self, values: dict) -> None:
+        for attr, items in values.items():
+            setattr(self._project, attr, deepcopy(items))
+        self._project.mark_modified()
+        self._notify()
+
+    def redo(self) -> None:
+        self._apply(self._new)
+
+    def undo(self) -> None:
+        self._apply(self._old)
+
+
+class PanelEditCommand(SetProjectListsCommand):
+    """Sidebar edits (layers, marker numbers, live feeds) as one undo step."""
+
+    ALLOWED = SetProjectListsCommand.ALLOWED + (
+        "live_layers", "zones", "keypoints", "annotations", "active_layer")
+
+
+class SetViewStateCommand(_ProjectCommand):
+    """Show/hide or change the opacity of layers and elements in one undo step.
+
+    *changes* is ``[(collection, key, attribute, new_value)]``; layers are keyed
+    by name, everything else by id, so it survives list replacements.
+    """
+
+    MERGE_ID = 0x5E7
+    MERGE_SECONDS = 1.0
+
+    def __init__(self, project: "Project", changes: list[tuple[str, str, str, object]],
+                 description: str, on_change=None, mergeable: bool = False):
+        super().__init__(project, description, on_change)
+        self._mergeable = mergeable
+        self._stamp = time.monotonic()
+        self._new = {(c, k, a): v for c, k, a, v in changes}
+        self._old = {
+            target: getattr(item, target[2])
+            for target in self._new
+            if (item := self._find(*target[:2])) is not None
+        }
+
+    def _find(self, collection: str, key: str):
+        attr = "name" if collection == "layers" else "id"
+        return next((item for item in getattr(self._project, collection)
+                     if str(getattr(item, attr)) == key), None)
+
+    def _apply(self, values: dict) -> None:
+        for (collection, key, attr), value in values.items():
+            item = self._find(collection, key)
+            if item is not None:
+                setattr(item, attr, value)
+        self._project.mark_modified()
+        self._notify()
+
+    def redo(self) -> None:
+        self._apply(self._new)
+
+    def undo(self) -> None:
+        self._apply(self._old)
+
+    def id(self) -> int:
+        return self.MERGE_ID if self._mergeable else -1
+
+    def mergeWith(self, other) -> bool:  # noqa: N802
+        """Fold the many steps of one slider drag into a single undo entry."""
+        if (not isinstance(other, SetViewStateCommand)
+                or other._new.keys() != self._new.keys()
+                or other._stamp - self._stamp > self.MERGE_SECONDS):
+            return False
+        self._new = other._new
+        self._stamp = other._stamp
+        return True

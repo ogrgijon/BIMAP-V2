@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 from pathlib import Path
 
 from bimap.config import PROJECT_FILE_EXTENSION
-from bimap.models.project import Project
+from bimap.models.project import CURRENT_SCHEMA_VERSION, Project
 from bimap.models.zone import LatLon, Zone, ZoneType
 from bimap.models.keypoint import Keypoint
 
@@ -74,11 +74,25 @@ def resolve_element_conflict(project: Project, incoming, policy: str = "update_a
     return existing
 
 
+def migrate_project(project: Project) -> Project:
+    """Bring a project loaded from an older file up to the current layout.
+
+    Only lossless normalisations; files from older versions keep loading
+    exactly as before, and the version tag is written on the next save.
+    """
+    if project.schema_version < 2:
+        for kp in project.keypoints:
+            if not kp.group:
+                kp.group = "Default"
+    return project
+
+
 def save_project(project: Project, path: Path) -> None:
     """Serialise *project* to *path* (creates/overwrites the file)."""
     if path.suffix.lower() != PROJECT_FILE_EXTENSION:
         path = path.with_suffix(PROJECT_FILE_EXTENSION)
     try:
+        project.schema_version = CURRENT_SCHEMA_VERSION
         data = project.model_dump_json(indent=2)
         path.write_text(data, encoding="utf-8")
         project.file_path = str(path)
@@ -86,13 +100,22 @@ def save_project(project: Project, path: Path) -> None:
         raise ProjectIOError(f"Could not save project: {exc}") from exc
 
 
+def _secure_old_credentials(project: Project) -> None:
+    """Projects saved by older versions may hold tokens and passwords in clear:
+    move them to the OS keychain so the next save no longer writes them."""
+    from bimap.secrets import move_connection_secrets
+    for source in project.data_sources:
+        move_connection_secrets(source)
+
+
 def load_project(path: Path) -> Project:
     """Deserialise a .bimap file and return a Project instance."""
     try:
         raw = path.read_text(encoding="utf-8")
         data = json.loads(raw)
-        project = Project.model_validate(data)
+        project = migrate_project(Project.model_validate(data))
         project.file_path = str(path)
+        _secure_old_credentials(project)
         return project
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         raise ProjectIOError(f"Could not load project: {exc}") from exc
@@ -100,6 +123,7 @@ def load_project(path: Path) -> Project:
 
 def export_backup(project: Project, path: Path) -> None:
     """Export the project as a portable ZIP backup (.bimap.zip)."""
+    project.schema_version = CURRENT_SCHEMA_VERSION
     json_data = project.model_dump_json(indent=2)
     stem = Path(project.file_path).stem if project.file_path else "project"
     entry_name = stem + PROJECT_FILE_EXTENSION
@@ -122,7 +146,7 @@ def import_backup(path: Path) -> Project:
         else:
             raw = path.read_text(encoding="utf-8")
         data = json.loads(raw)
-        project = Project.model_validate(data)
+        project = migrate_project(Project.model_validate(data))
         project.file_path = ""   # not bound to a location yet
         return project
     except ProjectIOError:

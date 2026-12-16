@@ -9,6 +9,7 @@ No external OWSLib dependency; uses only ``requests`` + stdlib XML parsing.
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+from bimap.data.safe_xml import safe_fromstring
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -249,7 +250,7 @@ class CswCatalog:
             raise ValueError(f"CSW GetCapabilities failed: {exc}") from exc
         info: dict[str, Any] = {}
         try:
-            root = ET.fromstring(resp.text)
+            root = safe_fromstring(resp.text)
             info["title"] = _text(root, "Title")
             info["abstract"] = _text(root, "Abstract")
         except ET.ParseError:
@@ -261,7 +262,7 @@ class CswCatalog:
     @staticmethod
     def _parse_response(xml_text: str) -> list[CswRecord]:
         try:
-            root = ET.fromstring(xml_text)
+            root = safe_fromstring(xml_text)
         except ET.ParseError:
             return []
         records: list[CswRecord] = []

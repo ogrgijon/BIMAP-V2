@@ -1,4 +1,4 @@
-"""Searchable icon-font picker for keypoint markers."""
+"""Searchable icon-font picker for markers."""
 
 from __future__ import annotations
 

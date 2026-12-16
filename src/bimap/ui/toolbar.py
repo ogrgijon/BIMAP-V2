@@ -1,13 +1,14 @@
-"""Toolbar components: VS Code-style vertical ActivityBar + slim top SearchBar."""
+"""Toolbar components: tools toolbar (MapToolbar) + status-bar search controls."""
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QModelIndex, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QActionGroup, QStandardItem, QStandardItemModel
+from PyQt6.QtCore import QModelIndex, Qt, QVariantAnimation, pyqtSignal
+from PyQt6.QtGui import QAction, QActionGroup, QIcon, QStandardItem, QStandardItemModel
 from PyQt6.QtWidgets import (
     QCompleter,
     QComboBox,
     QDoubleSpinBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -66,37 +67,131 @@ QToolButton:pressed {
 }
 """
 
+# Controls embedded in the blue status bar: translucent white on the bar colour,
+# turning solid white while the user is typing.
 _SEARCH_BAR_QSS = """
-QToolBar {
-    background: #2D2D2D;
-    border-bottom: 1px solid #3C3C3C;
-    spacing: 4px;
-    padding: 3px 8px;
-}
-QToolButton {
-    background: #3C3C3C;
-    border: 1px solid #555555;
-    color: #D4D4D4;
-    border-radius: 3px;
-    padding: 2px 8px;
+QLineEdit, QComboBox, QToolButton {
+    background: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    border-radius: 4px;
+    color: #FFFFFF;
     font-size: 11px;
+    min-height: 18px;
+    max-height: 18px;
+    padding: 0px 8px;
 }
-QToolButton:hover {
-    background: #4A4A4A;
-    border-color: #007ACC;
+QLineEdit { placeholder-text-color: rgba(255, 255, 255, 0.80); }
+QLineEdit:hover, QComboBox:hover, QToolButton:hover {
+    background: rgba(255, 255, 255, 0.28);
+    border-color: #FFFFFF;
+}
+QToolButton { padding: 0px 12px; }
+QToolButton:pressed { background: #005A9E; }
+QComboBox QAbstractItemView {
+    background: #2D2D2D;
+    color: #D4D4D4;
+    selection-background-color: #007ACC;
 }
 """
+
+
+# Set on the widget itself while focused: a ``:focus`` rule in the parent sheet
+# does not update the placeholder colour.
+_FOCUSED_INPUT_QSS = """
+QLineEdit {
+    background: #FFFFFF;
+    border-color: #FFFFFF;
+    color: #1E1E1E;
+    placeholder-text-color: #6A6A6A;
+    selection-background-color: #007ACC;
+    selection-color: #FFFFFF;
+}
+"""
+
+
+class _ExpandingLineEdit(QLineEdit):
+    """Line edit that grows slightly while it has the keyboard focus."""
+
+    COLLAPSED_WIDTH = 200
+    EXPANDED_WIDTH = 300
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setFixedWidth(self.COLLAPSED_WIDTH)
+        self._animation = QVariantAnimation(self)
+        self._animation.setDuration(140)
+        self._animation.valueChanged.connect(lambda width: self.setFixedWidth(int(width)))
+
+    def focusInEvent(self, event) -> None:  # noqa: N802
+        super().focusInEvent(event)
+        self.setStyleSheet(_FOCUSED_INPUT_QSS)
+        self._resize_to(self.EXPANDED_WIDTH)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        super().focusOutEvent(event)
+        self.setStyleSheet("")
+        self._resize_to(self.COLLAPSED_WIDTH)
+
+    def _resize_to(self, width: int) -> None:
+        self._animation.stop()
+        self._animation.setStartValue(self.width())
+        self._animation.setEndValue(width)
+        self._animation.start()
+
+
+# ── Status-bar building blocks ───────────────────────────────────────────────
+
+
+def status_separator() -> QFrame:
+    """Thin vertical rule between status-bar groups."""
+    line = QFrame()
+    line.setObjectName("statusSeparator")
+    line.setFixedSize(1, 14)
+    return line
+
+
+class StatusField(QLabel):
+    """Status-bar read-out: a muted caption followed by its value."""
+
+    def __init__(self, caption: str, value: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._caption = caption
+        self.setContentsMargins(4, 0, 4, 0)
+        self.set_value(value)
+
+    def set_value(self, value: str) -> None:
+        text = f"<span style='color:#BFE0F7'>{self._caption}</span>"
+        if value:
+            text += f"&nbsp;&nbsp;{value}"
+        self.setText(text)
+
+
+class NetworkIndicator(QLabel):
+    """Coloured dot plus the current connectivity state."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setContentsMargins(4, 0, 4, 0)
+        self.set_online(True)
+
+    def set_online(self, is_online: bool) -> None:
+        color = "#8CF5A0" if is_online else "#FFC266"
+        text = t("Online") if is_online else t("Offline")
+        self.setText(f"<span style='color:{color}'>●</span>&nbsp;&nbsp;{text}")
+
 
 # ── SearchBar ────────────────────────────────────────────────────────────────
 
 
-class SearchBar(QToolBar):
+class SearchBar(QWidget):
     """
-    Slim top toolbar containing:
+    Status-bar controls:
       • Geocoder search input + Search button
-      • Map element attribute search with autocomplete
       • Tile provider selector
-      • Zoom in / Zoom out
+
+    It also owns the map element attribute search (autocomplete), whose input is
+    hosted by MapToolbar.
 
     Signals
     -------
@@ -104,50 +199,55 @@ class SearchBar(QToolBar):
     element_search_text_changed(str)
     element_search_requested(object)
     tile_provider_changed(str)
-    zoom_in_requested()
-    zoom_out_requested()
     """
 
     search_requested = pyqtSignal(str)
     element_search_text_changed = pyqtSignal(str)
     element_search_requested = pyqtSignal(object)
     tile_provider_changed = pyqtSignal(str)
-    zoom_in_requested = pyqtSignal()
-    zoom_out_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__("Search & Map Controls", parent)
-        self.setMovable(False)
-        self.setFloatable(False)
+        super().__init__(parent)
         self.setStyleSheet(_SEARCH_BAR_QSS)
+        # Keep the natural width: on wide windows the spare room must not open
+        # gaps between a caption and its control.
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
 
         # ── Geocoder ──────────────────────────────────────────────────────── #
-        self._search_edit = QLineEdit()
+        self._search_edit = _ExpandingLineEdit()
         self._search_edit.setPlaceholderText("🔍  " + t("Search location…"))
-        self._search_edit.setMinimumWidth(240)
-        self._search_edit.setMaximumWidth(400)
-        self._search_edit.setStyleSheet(
-            "font-size: 12px; padding: 4px 8px;"
-            "background:#3C3C3C; color:#D4D4D4;"
-            "border:1px solid #555; border-radius:3px;"
-        )
         self._search_edit.returnPressed.connect(self._emit_search)
-        self.addWidget(self._search_edit)
+        layout.addWidget(self._search_edit)
 
         btn_search = QToolButton(self)
         btn_search.setText(t("Search"))
         btn_search.setToolTip(t("Search location (Enter)"))
         btn_search.clicked.connect(self._emit_search)
-        self.addWidget(btn_search)
+        layout.addWidget(btn_search)
 
-        self.addSeparator()
+        # ── Tile provider ─────────────────────────────────────────────────── #
+        layout.addSpacing(6)
+        layout.addWidget(status_separator())
+        layout.addSpacing(6)
+        layout.addWidget(StatusField(t("Map")))
+        self._provider_combo = QComboBox()
+        self._provider_combo.setToolTip(t("Tile provider"))
+        for key, info in TILE_PROVIDERS.items():
+            self._provider_combo.addItem(info["label"], key)
+        self._provider_combo.currentIndexChanged.connect(
+            lambda: self.tile_provider_changed.emit(self._provider_combo.currentData())
+        )
+        layout.addWidget(self._provider_combo)
 
-        # ── Map element search ────────────────────────────────────────────── #
+        # ── Map element search (displayed by MapToolbar.add_right_widget) ─── #
         self._element_search_edit = QLineEdit()
         self._element_search_edit.setPlaceholderText(t("Search map attributes…"))
         self._element_search_edit.setToolTip(t("Search map attributes and element values"))
         self._element_search_edit.setMinimumWidth(220)
-        self._element_search_edit.setMaximumWidth(420)
+        self._element_search_edit.setMaximumWidth(320)
         self._element_search_edit.setStyleSheet(
             "font-size: 12px; padding: 4px 8px;"
             "background:#3C3C3C; color:#D4D4D4;"
@@ -163,37 +263,10 @@ class SearchBar(QToolBar):
         self._element_completer.activated[QModelIndex].connect(
             self._on_element_suggestion_activated
         )
-        self.addWidget(self._element_search_edit)
 
-        self.addSeparator()
-
-        # ── Tile provider ─────────────────────────────────────────────────── #
-        self.addWidget(QLabel(t("  Map: ")))
-        self._provider_combo = QComboBox()
-        self._provider_combo.setToolTip(t("Tile provider"))
-        self._provider_combo.setStyleSheet(
-            "background:#3C3C3C; color:#D4D4D4;"
-            "border:1px solid #555; border-radius:3px; padding:2px 6px;"
-        )
-        for key, info in TILE_PROVIDERS.items():
-            self._provider_combo.addItem(info["label"], key)
-        self._provider_combo.currentIndexChanged.connect(
-            lambda: self.tile_provider_changed.emit(self._provider_combo.currentData())
-        )
-        self.addWidget(self._provider_combo)
-
-        self.addSeparator()
-
-        # ── Zoom ──────────────────────────────────────────────────────────── #
-        zi = QAction("＋", self)
-        zi.setToolTip(t("Zoom in  [ + ]"))
-        zi.triggered.connect(self.zoom_in_requested)
-        self.addAction(zi)
-
-        zo = QAction("－", self)
-        zo.setToolTip(t("Zoom out  [ - ]"))
-        zo.triggered.connect(self.zoom_out_requested)
-        self.addAction(zo)
+    @property
+    def element_search_widget(self) -> QLineEdit:
+        return self._element_search_edit
 
     def set_tile_provider(self, key: str) -> None:
         idx = self._provider_combo.findData(key)
@@ -252,6 +325,8 @@ class MapToolbar(QToolBar):
     tool_selected = pyqtSignal(str)
     import_requested = pyqtSignal()
     print_requested = pyqtSignal()
+    zoom_in_requested = pyqtSignal()
+    zoom_out_requested = pyqtSignal()
     toggle_grid_requested = pyqtSignal(bool)
     # Emitted when the user types a degree value into the rotate spinbox
     rotate_degree_changed = pyqtSignal(float)
@@ -260,6 +335,8 @@ class MapToolbar(QToolBar):
     _NAVIGATE_TOOLS_PRIMARY: list[tuple[str, str, ToolMode]] = [
         ("⬡", "Select / move elements", ToolMode.SELECT),
         ("✋", "Pan the map", ToolMode.PAN),
+        ("ⓘ", "Identify: click a marker to open its viewer, double-click to open its form; "
+              "click a parcel / feature on an active image layer to see its data", ToolMode.IDENTIFY),
     ]
     _ROTATE_MOVE_TOOLS: list[tuple[str, str, ToolMode]] = [
         ("↻", "Rotate zone (click zone, then ↑/↓ to rotate 1° at a time)", ToolMode.ROTATE_ELEMENT),
@@ -280,7 +357,7 @@ class MapToolbar(QToolBar):
         ("⤢", "Draw polyline (click points, double-click to finish)", ToolMode.DRAW_POLYLINE),
         ("▭", "Draw rectangle zone", ToolMode.DRAW_RECTANGLE),
         ("◯", "Draw circle zone", ToolMode.DRAW_CIRCLE),
-        ("📍", "Place keypoint marker", ToolMode.DRAW_KEYPOINT),
+        ("📍", "Place marker", ToolMode.DRAW_KEYPOINT),
         ("T", "Place text annotation", ToolMode.DRAW_TEXT),
     ]
     _TOOL_SHORTCUTS: dict[ToolMode, str] = {
@@ -291,6 +368,7 @@ class MapToolbar(QToolBar):
         ToolMode.EDIT_VERTICES: "V",
         ToolMode.MAGIC_WAND: "L",
         ToolMode.MEASURE: "M",
+        ToolMode.IDENTIFY: "I",
         ToolMode.DIMENSION: "D",
         ToolMode.DRAW_POLYGON: "P",
         ToolMode.DRAW_LINE: "L",
@@ -441,35 +519,55 @@ class MapToolbar(QToolBar):
 
         self.addSeparator()
 
+        # ── Grid precision-move toggle ────────────────────────────────────── #
+        act_grid = QAction("⊞", self)
+        act_grid.setToolTip(t("Toggle coordinate grid (precision move)"))
+        act_grid.setCheckable(True)
+        act_grid.toggled.connect(self.toggle_grid_requested)
+        self.addAction(act_grid)
+
+        # ── Utility actions ────────────────────────────────────────────────── #
+        act_import = QAction("⤓", self)
+        act_import.setToolTip(t("Import GeoJSON…"))
+        act_import.triggered.connect(self.import_requested)
+        self.addAction(act_import)
+
+        act_print = QAction("⎙", self)
+        act_print.setToolTip(t("Print / Export PDF…"))
+        act_print.triggered.connect(self.print_requested)
+        self.addAction(act_print)
+
+        help_button = create_help_button(self, self._show_help)
+        help_button.setIcon(QIcon())  # text glyph, styled like the other tools
+        help_button.setText("?")
+        self.addWidget(help_button)
+
         # ── Spacer — pushes right-side items to the right ────────────────── #
         spacer = QWidget()
         spacer.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
         self.addWidget(spacer)
+        # Right-side widgets are inserted before this action.
+        self._right_anchor = self.addSeparator()
+        self._right_anchor.setVisible(False)
 
-        # ── Grid precision-move toggle ────────────────────────────────────── #
-        act_grid = QAction("▦", self)
-        act_grid.setToolTip(t("Toggle coordinate grid (precision move)"))
-        act_grid.setCheckable(True)
-        act_grid.toggled.connect(self.toggle_grid_requested)
-        self.addAction(act_grid)
-
-        # ── Bottom utility actions ─────────────────────────────────────────── #
-        act_import = QAction("⬇", self)
-        act_import.setToolTip(t("Import GeoJSON…"))
-        act_import.triggered.connect(self.import_requested)
-        self.addAction(act_import)
-
-        act_print = QAction("🖶", self)
-        act_print.setToolTip(t("Print / Export PDF…"))
-        act_print.triggered.connect(self.print_requested)
-        self.addAction(act_print)
-
-        self.addWidget(create_help_button(self, self._show_help))
+        # ── Zoom ──────────────────────────────────────────────────────────── #
+        for symbol, tooltip, signal in (
+            ("＋", "Zoom in  [ + ]", self.zoom_in_requested),
+            ("－", "Zoom out  [ - ]", self.zoom_out_requested),
+        ):
+            act = QAction(symbol, self)
+            act.setToolTip(t(tooltip))
+            act.triggered.connect(signal)
+            self.addAction(act)
 
         # Default tool
         self._tool_actions[ToolMode.PAN].setChecked(True)
+
+    def add_right_widget(self, widget: QWidget) -> None:
+        """Place *widget* at the start of the right-hand group."""
+        self.insertWidget(self._right_anchor, widget)
 
     def _show_help(self) -> None:
         show_help_dialog(self, t("Application Help"), t("Map tools help"))

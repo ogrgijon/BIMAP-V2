@@ -72,6 +72,9 @@ Connect zones and keypoints to your data and have them auto-update:
 ### 📡 Real-Time Feeds
 Track moving assets on the map with live REST feeds. Configurable icons, trail history, and polling interval. Built-in presets for ISS, commercial flights, city bikes, and more.
 
+### 🌡️ Sensors
+A guided wizard (**External Data → Add sensors…**) binds markers to real sensors through SQL or REST: the current value shows on the marker and a history chart opens from its context menu. See the [sensors guide](docs/SENSORS.md).
+
 ### 📄 Professional PDF Export
 Full-featured **Map Composer** with WYSIWYG live preview:
 - A4 / A3 / Letter / Legal, portrait or landscape
@@ -121,7 +124,8 @@ python -m bimap.app
 |----------|-------------|
 | [docs/QUICK_START.md](docs/QUICK_START.md) | Short, practical guide to creating and exporting your first map |
 | [MANUAL.md](MANUAL.md) | Complete user manual — all features, panels, shortcuts |
-| [docs/EXTENSIONS.md](docs/EXTENSIONS.md) | HTML5 widget extensions — `BIMAP_DATA` reference and templates |
+| [docs/SENSORS.md](docs/SENSORS.md) | Connect markers to real sensors (SQL/REST), live values and history ([español](docs/SENSORS.es.md)) |
+| [docs/EXTENSIONS.md](docs/EXTENSIONS.md) | Native viewers (panels) — looks and options |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Architecture, tech stack, project structure, design decisions |
 | [docs/INSTALL.md](docs/INSTALL.md) | Detailed installation, building EXE, and CI pipeline |
 | [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) | How to contribute, code style, PR workflow |
@@ -147,7 +151,7 @@ python -m bimap.app
 
 ## ⚠️ Project status & safety
 
-MerekaiBIMAP is an experimental research project shared for learning and collaboration; it is not production-ready and carries no warranty. Do not store production credentials in `.bimap` project files. Open only projects and HTML/JavaScript extensions from trusted sources; extensions execute when viewed.
+MerekaiBIMAP is an experimental research project shared for learning and collaboration; it is not production-ready and carries no warranty. Do not store production credentials in `.bimap` project files. Open only projects from trusted sources.
 
 See [docs/INSTALL.md](docs/INSTALL.md#security-notes) for the full security note.
 

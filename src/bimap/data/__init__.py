@@ -12,7 +12,7 @@ from bimap.data.geopackage_source import GeoPackageSource
 from bimap.data.refresh import DataRefreshManager, RefreshWorker
 from bimap.data.sql_source import SqlSource
 from bimap.data.wfs_source import WfsSource
-from bimap.data.wms_source import WmsSource
+from bimap.data.wms_source import ImageSource, WmsSource
 from bimap.models.data_source import DataSource, SourceType
 
 
@@ -26,17 +26,28 @@ def build_connector(ds: DataSource) -> DataSourceBase:
                 sheet_name=c.get("sheet_name", 0),
             )
         case SourceType.SQL:
-            from bimap.secrets import get_secret
-            conn_str = get_secret(f"datasource_{str(ds.id)}") or c.get("connection_string", "")
+            from bimap.secrets import connection_secret
             return SqlSource(
-                connection_string=conn_str,
+                connection_string=connection_secret(ds, "connection_string"),
                 query=c.get("query", "SELECT 1"),
             )
         case SourceType.REST_API:
+            from bimap.secrets import connection_secret
             return ApiSource(
                 url=c.get("url", ""),
                 data_path=c.get("data_path", ""),
-                auth_token=c.get("auth_token", ""),
+                auth_token=connection_secret(ds, "auth_token"),
+                lat_field=c.get("lat_field", ""),
+                lon_field=c.get("lon_field", ""),
+                location_field=c.get("location_field", ""),
+                latest_by=c.get("latest_by", ""),
+                latest_order=c.get("latest_order", ""),
+                latest_require=c.get("latest_require", ""),
+                label_template=c.get("label_template", ""),
+                utm_x_field=c.get("utm_x_field", ""),
+                utm_y_field=c.get("utm_y_field", ""),
+                utm_epsg=c.get("utm_epsg", "25830"),
+                unique_by=c.get("unique_by", ""),
             )
         case SourceType.GEOJSON:
             return GeoJsonSource(path_or_url=c.get("path_or_url", ""))
@@ -52,7 +63,10 @@ def build_connector(ds: DataSource) -> DataSourceBase:
                 max_features=int(c.get("max_features", 500) or 500),
                 bbox=c.get("bbox", ""),
                 cql_filter=c.get("cql_filter", ""),
+                srsname=c.get("srsname", ""),
             )
+        case SourceType.WMS if c.get("mode") == "image":
+            return ImageSource()
         case SourceType.WMS:
             return WmsSource(
                 url=c.get("url", ""),

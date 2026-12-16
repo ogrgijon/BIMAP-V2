@@ -25,6 +25,59 @@ from bimap.models.form_design import FieldType, FormDesign
 from bimap.ui._utils import add_dialog_help_button
 
 
+def make_field_widget(field: Any, current_value: str) -> QWidget:
+    """Input widget for one form field, preset to *current_value*."""
+    ft = field.field_type
+    if ft == FieldType.TEXT:
+        w = QLineEdit()
+        w.setText(str(current_value))
+        return w
+    if ft == FieldType.NUMBER:
+        w = QDoubleSpinBox()
+        w.setRange(-1e12, 1e12)
+        w.setDecimals(4)
+        w.setSingleStep(1.0)
+        try:
+            w.setValue(float(current_value))
+        except (ValueError, TypeError):
+            w.setValue(0.0)
+        return w
+    if ft == FieldType.DROPDOWN:
+        w = QComboBox()
+        for opt in field.options:
+            w.addItem(opt)
+        if current_value in field.options:
+            w.setCurrentText(current_value)
+        elif field.options:
+            w.setCurrentIndex(0)
+        return w
+    if ft == FieldType.CHECKBOX:
+        w = QCheckBox()
+        w.setChecked(str(current_value).lower() in ("true", "1", "yes"))
+        return w
+    if ft == FieldType.DATE:
+        w = QDateEdit()
+        w.setCalendarPopup(True)
+        if current_value:
+            d = QDate.fromString(str(current_value), "yyyy-MM-dd")
+            if d.isValid():
+                w.setDate(d)
+            else:
+                w.setDate(QDate.currentDate())
+        else:
+            w.setDate(QDate.currentDate())
+        return w
+    if ft == FieldType.TEXTAREA:
+        w = QTextEdit()
+        w.setPlainText(str(current_value))
+        w.setMaximumHeight(100)
+        return w
+    # fallback
+    w = QLineEdit()
+    w.setText(str(current_value))
+    return w
+
+
 class FormFillDialog(QDialog):
     """Dynamic fill-in dialog rendered from a *FormDesign*.
 
@@ -73,7 +126,7 @@ class FormFillDialog(QDialog):
 
         for field in self._form.fields:
             existing = meta.get(field.label, field.default_value)
-            widget = self._make_widget(field, existing)
+            widget = make_field_widget(field, existing)
             self._widgets[field.label] = widget
             label_text = field.label
             if field.required:
@@ -95,57 +148,6 @@ class FormFillDialog(QDialog):
         vbox.addWidget(bbox)
 
         self.resize(440, max(200, 80 + len(self._form.fields) * 36))
-
-    def _make_widget(self, field: Any, current_value: str) -> QWidget:
-        ft = field.field_type
-        if ft == FieldType.TEXT:
-            w = QLineEdit()
-            w.setText(str(current_value))
-            return w
-        if ft == FieldType.NUMBER:
-            w = QDoubleSpinBox()
-            w.setRange(-1e12, 1e12)
-            w.setDecimals(4)
-            w.setSingleStep(1.0)
-            try:
-                w.setValue(float(current_value))
-            except (ValueError, TypeError):
-                w.setValue(0.0)
-            return w
-        if ft == FieldType.DROPDOWN:
-            w = QComboBox()
-            for opt in field.options:
-                w.addItem(opt)
-            if current_value in field.options:
-                w.setCurrentText(current_value)
-            elif field.options:
-                w.setCurrentIndex(0)
-            return w
-        if ft == FieldType.CHECKBOX:
-            w = QCheckBox()
-            w.setChecked(str(current_value).lower() in ("true", "1", "yes"))
-            return w
-        if ft == FieldType.DATE:
-            w = QDateEdit()
-            w.setCalendarPopup(True)
-            if current_value:
-                d = QDate.fromString(str(current_value), "yyyy-MM-dd")
-                if d.isValid():
-                    w.setDate(d)
-                else:
-                    w.setDate(QDate.currentDate())
-            else:
-                w.setDate(QDate.currentDate())
-            return w
-        if ft == FieldType.TEXTAREA:
-            w = QTextEdit()
-            w.setPlainText(str(current_value))
-            w.setMaximumHeight(100)
-            return w
-        # fallback
-        w = QLineEdit()
-        w.setText(str(current_value))
-        return w
 
     def _read_widget(self, field: Any) -> str:
         w = self._widgets.get(field.label)

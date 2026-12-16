@@ -89,10 +89,10 @@ python -m pytest tests/ --cov=src/bimap --cov-report=term-missing
 ### Portable EXE (recommended — no install required)
 
 ```powershell
-.\installer\build_installer.ps1 -Version 2.1.0 -PortableOnly
+.\installer\build_installer.ps1 -Version 2.2.0 -PortableOnly
 ```
 
-Output: `BIMAP-v2.1.0-windows-x64-portable.exe` — double-click to run, no Python needed.
+Output: `BIMAP-v2.2.0-windows-x64-portable.exe` — double-click to run, no Python needed.
 
 ### Onedir build (for Inno Setup installer)
 
@@ -108,7 +108,7 @@ Then compile the installer:
 
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\setup.iss
-# Output: installer\Output\BIMAP-v2.1.0-setup.exe
+# Output: installer\Output\BIMAP-v2.2.0-setup.exe
 ```
 
 ### Bumping the Version
@@ -138,8 +138,8 @@ Pipeline steps:
 ### Triggering a Release
 
 ```bash
-git tag v2.1.0
-git push origin v2.1.0
+git tag v2.2.0
+git push origin v2.2.0
 ```
 
 The workflow automatically builds the EXE, creates a GitHub Release, and attaches the portable binary.
@@ -158,11 +158,11 @@ SQL connection strings and REST API tokens are stored **in plaintext** inside `.
 - Add your project files to `.gitignore` if they reference production databases or APIs.
 - For production use, integrate a secret manager (environment variables, `keyring`, Vault) — this is not yet implemented.
 
-### HTML/JavaScript extensions
+### Viewers
 
-Custom extensions execute JavaScript when previewed or opened in the viewer. Treat
-project files and extension templates from untrusted sources as executable content:
-open only trusted files, and avoid exposing sensitive data to extensions.
+Viewers are drawn natively by the application; project files cannot run HTML or
+JavaScript. Viewers saved as custom HTML/JavaScript by older versions are shown
+as unsupported and never executed.
 
 ### SQL query execution
 
@@ -170,7 +170,7 @@ The SQL connector enforces a `SELECT`-only guard and uses SQLAlchemy `text()` pa
 
 ### Network requests
 
-MerekaiBIMAP fetches tiles from external providers (OSM, CartoDB, etc.) and geocodes via Nominatim. Your IP is visible to those services. See:
+MerekaiBIMAP fetches tiles from external providers (OSM, Esri, etc.) and geocodes via Nominatim. Your IP is visible to those services. See:
 - [OSM Tile Usage Policy](https://operations.osmfoundation.org/policies/tiles/)
 - [Nominatim Usage Policy](https://operations.osmfoundation.org/policies/nominatim/)
 

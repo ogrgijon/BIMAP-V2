@@ -19,13 +19,6 @@ from PyQt6.QtWidgets import QApplication, QSplashScreen
 
 from bimap.config import APP_NAME, APP_ORGANISATION, APP_VERSION, THEME_QSS_PATH
 
-# QWebEngineView requires its module to be imported BEFORE QApplication is created.
-# Do it here unconditionally so the viewer dialog works regardless of import order.
-try:
-    from PyQt6.QtWebEngineWidgets import QWebEngineView as _QWebEngineView  # noqa: F401
-except ImportError:
-    pass  # PyQt6-WebEngine not installed; viewer will fall back to system browser
-
 # Suppress Qt font-directory warnings (harmless on systems without certain fonts)
 os.environ.setdefault("QT_LOGGING_RULES", "qt.qpa.fonts=false")
 

@@ -34,6 +34,7 @@ htmlcov/
 # ── Editor & IDE ──────────────────────────────────────────────────────────────
 .vscode/*
 !.vscode/launch.json
+!.vscode/tasks.json
 .idea/
 *.sublime-project
 *.sublime-workspace
@@ -105,3 +106,6 @@ desktop.ini
 
 # ── Dev/test source packs (local only, not for distribution) ─────────────────
 src/bimap/packs/*_dev.bsp
+
+# ── Claude Code local settings ───────────────────────────────────────────────
+.claude/

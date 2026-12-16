@@ -25,6 +25,11 @@ class DataSourceBase(ABC):
     def disconnect(self) -> None:
         """Release resources."""
 
+    @property
+    def needs_connect(self) -> bool:
+        """False when ``fetch()`` can run without a prior ``connect()`` round-trip."""
+        return True
+
     def get_extent(self) -> list[float] | None:
         """Return [min_lat, min_lon, max_lat, max_lon] if known, else None.
 

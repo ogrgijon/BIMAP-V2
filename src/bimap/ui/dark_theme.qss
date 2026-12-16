@@ -167,6 +167,11 @@ QPushButton:pressed {
 QPushButton:default {
     border-color: #007ACC;
 }
+QPushButton:disabled, QPushButton:disabled:hover {
+    background-color: #2A2A2A;
+    color: #6B6B6B;
+    border: 1px dashed #444444;
+}
 
 /* ── Group boxes ──────────────────────────────────────────────────────────── */
 QGroupBox {
@@ -252,10 +257,29 @@ QStatusBar {
     background-color: #007ACC;
     color: #FFFFFF;
     font-size: 11px;
+    min-height: 30px;
+    padding: 0 6px;
+}
+QStatusBar::item {
+    border: none;
 }
 QStatusBar QLabel {
     color: #FFFFFF;
     background: transparent;
+    font-size: 11px;
+}
+QStatusBar QFrame#statusSeparator {
+    background-color: #66AFE0;
+    border: none;
+}
+QStatusBar QPushButton#statusButton {
+    background: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    color: #FFFFFF;
+    font-size: 11px;
+    min-height: 18px;
+    max-height: 18px;
+    padding: 0 10px;
 }
 
 /* ── Check boxes ──────────────────────────────────────────────────────────── */

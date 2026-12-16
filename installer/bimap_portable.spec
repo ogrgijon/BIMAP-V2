@@ -20,6 +20,7 @@ a = Analysis(
         (str(ROOT / "bimap.ico"),                      "."),
         (str(ROOT / "bimap_splash.png"),               "."),
         (str(ROOT / "src" / "bimap" / "ui" / "dark_theme.qss"), "bimap/ui"),
+        (str(ROOT / "manual"), "manual"),
     ],
     hiddenimports=[
         # PyQt6 extras that the hook may miss
@@ -52,6 +53,8 @@ a = Analysis(
         "tkinter",
         "unittest",
         "xmlrpc",
+        "PyQt6.QtWebEngineWidgets",
+        "PyQt6.QtWebEngineCore",
         "reportlab",   # not used -- QPdfWriter handles PDF output
     ],
     noarchive=False,

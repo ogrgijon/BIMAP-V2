@@ -1,4 +1,4 @@
-"""Open icon catalog used by keypoint markers.
+"""Open icon catalog used by markers.
 
 The catalog uses Unicode symbols as a dependency-free fallback. A Font
 Awesome Free Solid font may be packaged as ``fa-solid-900.ttf``; when it is

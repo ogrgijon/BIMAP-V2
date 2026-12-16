@@ -16,6 +16,23 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 # Force offscreen rendering so Qt widgets can be instantiated in CI / headless
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+# Keep tests away from the user's real settings (language, last folders, ...).  On
+# Windows QSettings(org, app) always targets the registry, so the class itself is
+# replaced by a throw-away INI-backed one before any bimap module imports it.
+import tempfile  # noqa: E402
+
+import PyQt6.QtCore as _qtcore  # noqa: E402
+
+_SETTINGS_FILE = os.path.join(tempfile.mkdtemp(prefix="bimap-test-settings-"), "test.ini")
+
+
+class _IsolatedSettings(_qtcore.QSettings):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(_SETTINGS_FILE, _qtcore.QSettings.Format.IniFormat)
+
+
+_qtcore.QSettings = _IsolatedSettings
+
 
 @pytest.fixture(scope="session")
 def qapp():
@@ -26,6 +43,50 @@ def qapp():
     # Drain thread pool so no QPixmap is created after QApplication is gone
     from PyQt6.QtCore import QThreadPool
     QThreadPool.globalInstance().waitForDone(3000)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_discard_prompt():
+    """A window left with unsaved changes must not stop the run on a modal question.
+
+    Session scope: module fixtures close leftover windows during their teardown.
+    """
+    from bimap.ui.main_window import MainWindow
+    original = MainWindow._confirm_discard
+    MainWindow._confirm_discard = lambda _self: True
+    yield
+    MainWindow._confirm_discard = original
+
+
+@pytest.fixture(autouse=True)
+def _no_real_network(monkeypatch, request):
+    """Tests never reach a real server: a forgotten mock fails at once instead of hanging.
+
+    Opt out with ``@pytest.mark.network`` (none exist today).
+    """
+    if request.node.get_closest_marker("network"):
+        return
+    import requests
+
+    def _blocked(self, *a, **k):
+        target = k.get("url") or (a[1] if len(a) > 1 else "?")
+        raise AssertionError(f"real network request in a test: {target}")
+
+    monkeypatch.setattr(requests.Session, "request", _blocked)
+
+
+@pytest.fixture(autouse=True)
+def _no_tile_fetching(monkeypatch, request):
+    """Map widgets must not start tile downloads in worker threads.
+
+    A worker hitting the blocked network raises outside the test, so the
+    failure would land on whichever test happens to be running (flaky).
+    """
+    if request.node.get_closest_marker("network"):
+        return
+    from bimap.ui.map_canvas.tile_widget import TileWidget
+
+    monkeypatch.setattr(TileWidget, "_refresh_tiles", lambda self: None)
 
 
 @pytest.fixture

@@ -8,9 +8,9 @@ from pydantic import BaseModel, Field
 
 
 class ExtensionTemplate(BaseModel):
-    """A named, reusable HTML5/CSS/JS extension stored in the project library."""
+    """A named, reusable native viewer (a panel spec) stored in the project library."""
 
     id: UUID = Field(default_factory=uuid4)
-    name: str = "My Extension"
+    name: str = "My Viewer"
     description: str = ""
-    html: str = ""         # full HTML5 document (MerekaiBIMAP_DATA is injected at runtime)
+    html: str = ""         # panel spec JSON (see engine/panel_spec.py); old files hold HTML, never run

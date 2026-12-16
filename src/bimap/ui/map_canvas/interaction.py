@@ -20,7 +20,7 @@ from PyQt6.QtGui import (
     QPen,
     QPolygonF,
 )
-from PyQt6.QtWidgets import QToolTip
+from PyQt6.QtWidgets import QApplication, QToolTip
 
 from bimap.i18n import t
 from bimap.models.annotation import Annotation, AnnotationType, AnnotationStyle, CanvasPosition
@@ -43,10 +43,12 @@ class ToolMode(StrEnum):
     DRAW_TEXT = "draw_text"
     MAGIC_WAND = "magic_wand"
     MOVE_ELEMENT = "move_element"
+    MOVE_LABEL = "move_label"
     EDIT_VERTICES = "edit_vertices"
     ROTATE_ELEMENT = "rotate_element"
     MEASURE = "measure"
     DIMENSION = "dimension"
+    IDENTIFY = "identify"
 
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -102,6 +104,8 @@ class InteractionHandler(QObject):
     """Manages drawing state and emits signals when elements are created."""
 
     request_repaint = pyqtSignal()
+    identify_requested = pyqtSignal(float, float)     # lat, lon of the click
+    identify_feature_requested = pyqtSignal(str, int)  # source_id, row index of a data-layer point
     draw_finished = pyqtSignal(str, object)           # element_type, model_object
     element_selected = pyqtSignal(str, str)           # element_type, id string
     multi_select_finished = pyqtSignal(list)          # list[(etype, eid)]
@@ -109,7 +113,10 @@ class InteractionHandler(QObject):
     element_move_dropped = pyqtSignal(str, str, float, float)  # etype, eid, lat, lon
     zone_vertices_changed = pyqtSignal(str, object)  # zone_id, replacement coordinates
     open_extension_requested = pyqtSignal(str, str)   # element_type, element_id
+    open_form_requested = pyqtSignal(str, str)        # element_type, element_id
     element_rotated = pyqtSignal(str, str, float)     # etype, eid, new_degrees
+    label_dragged = pyqtSignal(float, float)          # live offset_x, offset_y
+    label_moved = pyqtSignal(str, float, float)       # zone_id, offset_x, offset_y
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -147,6 +154,10 @@ class InteractionHandler(QObject):
         self._vertex_drag_start_px: QPointF | None = None
         self._vertex_drag_px: QPointF | None = None
         self._vertex_selected_index: int | None = None
+        # Move-label state
+        self._label_zone: "Zone | None" = None
+        self._label_drag_start: QPointF | None = None
+        self._label_origin: tuple[float, float] = (0.0, 0.0)
         # Rotate-element state
         self._rotate_element_type: str | None = None
         self._rotate_element_id: str | None = None
@@ -165,6 +176,17 @@ class InteractionHandler(QObject):
         self._hover_timer.timeout.connect(self._on_hover_timeout)
         self._hover_pos: QPointF | None = None
         self._hover_canvas: "TileWidget | None" = None
+        # Identify tool: delayed single click (so a double click can win)
+        self._pending_viewer_id: str | None = None
+        self._click_timer = QTimer(self)
+        self._click_timer.setSingleShot(True)
+        self._click_timer.timeout.connect(self._fire_pending_viewer)
+
+    def _fire_pending_viewer(self) -> None:
+        eid, self._pending_viewer_id = self._pending_viewer_id, None
+        if eid:
+            QToolTip.hideText()
+            self.open_extension_requested.emit("keypoint", eid)
 
     @property
     def tool(self) -> ToolMode:
@@ -207,6 +229,22 @@ class InteractionHandler(QObject):
         self._tool = mode
         self._reset_draw_state()
 
+    def pan_by(self, delta: QPointF, mouse_pos: QPointF) -> None:
+        """Shift the in-progress screen-pixel geometry after the map moved."""
+        for pts in (self._polygon_pts, self._lasso_pts, self._measure_pts):
+            pts[:] = [p + delta for p in pts]
+        for name in (
+            "_rect_start", "_rect_end", "_line_start", "_line_end",
+            "_circle_center", "_circle_edge",
+            "_select_rect_start", "_select_rect_end",
+            "_vertex_drag_start_px", "_vertex_drag_px",
+            "_move_preview_px", "_label_drag_start",
+        ):
+            point = getattr(self, name)
+            if point is not None:
+                setattr(self, name, point + delta)
+        self._mouse_pos = mouse_pos
+
     def set_vertex_edit_zone(self, zone_id: str) -> None:
         self._vertex_edit_zone_id = zone_id
         self._vertex_drag_index = None
@@ -219,7 +257,36 @@ class InteractionHandler(QObject):
     def multi_selected(self) -> list[tuple[str, str]]:
         return self._multi_selected
 
+    def start_move_label(self, zone: "Zone") -> None:
+        """Enter label mode: drag with the left button to move *zone*'s label."""
+        self.set_tool(ToolMode.MOVE_LABEL)
+        self._label_zone = zone
+
+    def _drag_label(self, pos: QPointF) -> None:
+        """Preview the offset while dragging (restored unless the drag is committed)."""
+        label = self._label_zone.label
+        delta = pos - self._label_drag_start
+        label.offset_x = round(self._label_origin[0] + delta.x(), 1)
+        label.offset_y = round(self._label_origin[1] + delta.y(), 1)
+        self.label_dragged.emit(label.offset_x, label.offset_y)
+        self.request_repaint.emit()
+
+    def _finish_label_drag(self, pos: QPointF) -> None:
+        self._drag_label(pos)
+        label = self._label_zone.label
+        moved = (label.offset_x, label.offset_y)
+        self._cancel_label_drag()   # the undo command applies the change
+        if moved != self._label_origin:
+            self.label_moved.emit(str(self._label_zone.id), *moved)
+
+    def _cancel_label_drag(self) -> None:
+        if self._label_drag_start is not None and self._label_zone is not None:
+            self._label_zone.label.offset_x, self._label_zone.label.offset_y = self._label_origin
+            self._label_drag_start = None
+
     def _reset_draw_state(self) -> None:
+        self._cancel_label_drag()
+        self._label_zone = None
         self._polygon_pts.clear()
         self._rect_start = None
         self._rect_end = None
@@ -331,6 +398,20 @@ class InteractionHandler(QObject):
                 self._lasso_active = True
                 self._multi_selected.clear()
 
+            case ToolMode.IDENTIFY:
+                kp = self._keypoint_at(pos, canvas)
+                feature = canvas.hit_test_data_layers(pos.x(), pos.y()) if kp is None else None
+                if feature is not None:
+                    self.identify_feature_requested.emit(*feature)
+                elif kp is None:
+                    lat, lon = canvas.px_to_lat_lon(pos.x(), pos.y())
+                    self.identify_requested.emit(lat, lon)
+                elif kp.extension_html:
+                    # Single click opens the viewer; wait out a possible
+                    # double click (which opens the form instead).
+                    self._pending_viewer_id = str(kp.id)
+                    self._click_timer.start(QApplication.doubleClickInterval())
+
             case ToolMode.MEASURE:
                 lat, lon = canvas.px_to_lat_lon(pos.x(), pos.y())
                 self._measure_pts.append(QPointF(pos))
@@ -374,6 +455,16 @@ class InteractionHandler(QObject):
                     # No element tracked yet — hit-test to pick one to move
                     self._pick_element_for_move(pos, canvas)
 
+            case ToolMode.MOVE_LABEL if self._label_zone is not None:
+                # Re-read the zone: undo/redo replaces the objects in the project.
+                zone_id = self._label_zone.id
+                self._label_zone = next(
+                    (z for z in canvas._project.zones if z.id == zone_id), None)
+                if self._label_zone is not None:
+                    label = self._label_zone.label
+                    self._label_origin = (label.offset_x, label.offset_y)
+                    self._label_drag_start = QPointF(pos)
+
             case ToolMode.ROTATE_ELEMENT:
                 self._pick_element_for_rotate(pos, canvas)
                 # Begin drag immediately if element is now active and cursor is
@@ -411,6 +502,11 @@ class InteractionHandler(QObject):
                 self.request_repaint.emit()
             case ToolMode.MOVE_ELEMENT:
                 self.request_repaint.emit()
+            case ToolMode.IDENTIFY:
+                self._hover_marker(event.position(), canvas)
+                self.request_repaint.emit()
+            case ToolMode.MOVE_LABEL if self._label_drag_start is not None:
+                self._drag_label(event.position())
             case ToolMode.ROTATE_ELEMENT if self._rotate_dragging and self._rotate_center_latlon:
                 # Compute angle from zone centre to current cursor position and
                 # use the delta from drag-start to update rotation continuously.
@@ -455,6 +551,8 @@ class InteractionHandler(QObject):
             case ToolMode.MAGIC_WAND if self._lasso_active:
                 self._lasso_active = False
                 self._finish_lasso(canvas)
+            case ToolMode.MOVE_LABEL if self._label_drag_start is not None:
+                self._finish_label_drag(pos)
             case ToolMode.MOVE_ELEMENT if self._move_dragging:
                 self._move_dragging = False
                 self._drop_moved_element(pos, canvas)
@@ -480,6 +578,14 @@ class InteractionHandler(QObject):
         if self._tool == ToolMode.DRAW_POLYGON and len(self._polygon_pts) >= 3:
             self._finish_polygon(canvas)
             return
+        if self._tool == ToolMode.IDENTIFY:
+            self._click_timer.stop()
+            self._pending_viewer_id = None
+            kp = self._keypoint_at(event.position(), canvas)
+            if kp is not None:
+                QToolTip.hideText()
+                self.open_form_requested.emit("keypoint", str(kp.id))
+            return
         if self._tool == ToolMode.SELECT:
             pos = event.position()
             project = getattr(canvas, "_project", None)
@@ -487,14 +593,13 @@ class InteractionHandler(QObject):
                 return
             # Hit-test keypoints first, then zones
             lat, lon = canvas.px_to_lat_lon(pos.x(), pos.y())
-            for kp in project.keypoints:
-                px = canvas.lat_lon_to_px(kp.lat, kp.lon)
-                if px and (pos - px).manhattanLength() <= 16:
-                    if getattr(kp, "extension_html", ""):
-                        self.open_extension_requested.emit("keypoint", str(kp.id))
-                    return
+            kp = self._keypoint_at(pos, canvas)
+            if kp is not None:
+                if getattr(kp, "extension_html", ""):
+                    self.open_extension_requested.emit("keypoint", str(kp.id))
+                return
             for zone in project.zones:
-                if self._point_in_zone(lat, lon, zone, canvas):
+                if project.is_shown(zone) and self._point_in_zone(lat, lon, zone, canvas):
                     if getattr(zone, "extension_html", ""):
                         self.open_extension_requested.emit("zone", str(zone.id))
                     return
@@ -630,6 +735,49 @@ class InteractionHandler(QObject):
         self._vertex_selected_index = None
         self.request_repaint.emit()
 
+    def _keypoint_at(self, pos: QPointF, canvas: "TileWidget") -> "Keypoint | None":
+        """Return the shown marker under *pos* (the topmost one), if any."""
+        project = canvas._project
+        if project is None:
+            return None
+        for kp in reversed(project.keypoints):
+            if not project.is_shown(kp):
+                continue
+            # The icon stands on the anchor: its body is centred ``icon_size``
+            # px above it, so that is where the click target is centred.
+            px = canvas.lat_lon_to_px(kp.lat, kp.lon)
+            if math.hypot(px.x() - pos.x(), px.y() - kp.icon_size - pos.y()) <= kp.icon_size + 4:
+                return kp
+        return None
+
+    def _hover_marker(self, pos: QPointF, canvas: "TileWidget") -> None:
+        """Identify tool: hand cursor and name tooltip over a marker."""
+        kp = self._keypoint_at(pos, canvas)
+        if kp is None:
+            hit = canvas.hit_test_data_layers(pos.x(), pos.y())
+            rows = canvas._data_layer_rows.get(hit[0], []) if hit else []
+            if hit and 0 <= hit[1] < len(rows):
+                canvas.setCursor(Qt.CursorShape.PointingHandCursor)
+                row = rows[hit[1]]
+                layer = canvas.data_layer_for(hit[0])
+                name = layer.tooltip_for(row) if layer else ""
+                if not name:
+                    name = str(row.get("_label") or row.get("título") or row.get("nombre") or "")
+                QToolTip.showText(canvas.mapToGlobal(pos.toPoint()),
+                                  (name + "\n" if name else "") + t("Click: view data"), canvas)
+                return
+            if canvas.cursor().shape() == Qt.CursorShape.PointingHandCursor:
+                canvas.setCursor(Qt.CursorShape.WhatsThisCursor)
+                QToolTip.hideText()
+            return
+        canvas.setCursor(Qt.CursorShape.PointingHandCursor)
+        lines = [kp.name] if kp.name else []
+        if kp.extension_html:
+            lines.append(t("Click: open viewer"))
+        lines.append(t("Double-click: open form"))
+        if lines:
+            QToolTip.showText(canvas.mapToGlobal(pos.toPoint()), "\n".join(lines), canvas)
+
     def _on_hover_timeout(self) -> None:
         """Called after hover delay — hit-test data features and show tooltip."""
         if self._hover_pos is None or self._hover_canvas is None:
@@ -659,8 +807,10 @@ class InteractionHandler(QObject):
                 break
             tooltip_parts.append(f"{key}: {value}")
 
-        if tooltip_parts:
-            tooltip_text = "\n".join(tooltip_parts)
+        layer = canvas.data_layer_for(source_id)
+        custom = layer.tooltip_for(row_data) if layer else ""
+        if custom or tooltip_parts:
+            tooltip_text = custom or "\n".join(tooltip_parts)
             # Show tooltip at global mouse position
             global_pos = canvas.mapToGlobal(self._hover_pos.toPoint())
             QToolTip.showText(global_pos, tooltip_text, canvas)
@@ -737,7 +887,7 @@ class InteractionHandler(QObject):
         project = canvas._project
 
         for zone in project.zones:
-            if not zone.coordinates:
+            if not zone.coordinates or not project.is_shown(zone):
                 continue
             if zone.zone_type == ZoneType.CIRCLE:
                 c = zone.coordinates[0]
@@ -755,7 +905,7 @@ class InteractionHandler(QObject):
 
         for kp in project.keypoints:
             px = canvas.lat_lon_to_px(kp.lat, kp.lon)
-            if self._point_in_lasso(px.x(), px.y()):
+            if project.is_shown(kp) and self._point_in_lasso(px.x(), px.y() - kp.icon_size):
                 found.append(("keypoint", str(kp.id)))
 
         # Build a polygon Zone from the lasso outline
@@ -872,17 +1022,14 @@ class InteractionHandler(QObject):
         if not canvas._project:
             return
         lat, lon = canvas.px_to_lat_lon(pos.x(), pos.y())
-        for kp in canvas._project.keypoints:
-            kp_px = canvas.lat_lon_to_px(kp.lat, kp.lon)
-            dx = kp_px.x() - pos.x()
-            dy = kp_px.y() - pos.y()
-            if math.sqrt(dx * dx + dy * dy) <= kp.icon_size + 4:
-                self._move_element_type = "keypoint"
-                self._move_element_id = str(kp.id)
-                self.request_repaint.emit()
-                return
+        kp = self._keypoint_at(pos, canvas)
+        if kp is not None:
+            self._move_element_type = "keypoint"
+            self._move_element_id = str(kp.id)
+            self.request_repaint.emit()
+            return
         for zone in canvas._project.zones:
-            if getattr(zone, "locked", False):
+            if getattr(zone, "locked", False) or not canvas._project.is_shown(zone):
                 continue
             if self._point_in_zone(lat, lon, zone, canvas):
                 self._move_element_type = "zone"
@@ -890,7 +1037,7 @@ class InteractionHandler(QObject):
                 self.request_repaint.emit()
                 return
         for ann in canvas._project.annotations:
-            if ann.visible and self._point_in_annotation(pos, ann, canvas):
+            if canvas._project.is_shown(ann) and self._point_in_annotation(pos, ann, canvas):
                 self._move_element_type = "annotation"
                 self._move_element_id = str(ann.id)
                 self.request_repaint.emit()
@@ -916,26 +1063,23 @@ class InteractionHandler(QObject):
 
         # Annotations are painted above the other map elements.
         for ann in reversed(canvas._project.annotations):
-            if ann.visible and self._point_in_annotation(pos, ann, canvas):
+            if canvas._project.is_shown(ann) and self._point_in_annotation(pos, ann, canvas):
                 self._selected_type = "annotation"
                 self._selected_id = str(ann.id)
                 self.element_selected.emit("annotation", str(ann.id))
                 return
 
         # Check keypoints (small target)
-        for kp in canvas._project.keypoints:
-            kp_px = canvas.lat_lon_to_px(kp.lat, kp.lon)
-            dx = kp_px.x() - pos.x()
-            dy = kp_px.y() - pos.y()
-            if math.sqrt(dx * dx + dy * dy) <= kp.icon_size + 4:
-                self._selected_type = "keypoint"
-                self._selected_id = str(kp.id)
-                self.element_selected.emit("keypoint", str(kp.id))
-                return
+        kp = self._keypoint_at(pos, canvas)
+        if kp is not None:
+            self._selected_type = "keypoint"
+            self._selected_id = str(kp.id)
+            self.element_selected.emit("keypoint", str(kp.id))
+            return
 
         # Check zones (skip locked zones)
         for zone in canvas._project.zones:
-            if getattr(zone, 'locked', False):
+            if getattr(zone, "locked", False) or not canvas._project.is_shown(zone):
                 continue
             if self._point_in_zone(lat, lon, zone, canvas):
                 self._selected_type = "zone"
@@ -970,7 +1114,7 @@ class InteractionHandler(QObject):
         rect = QRectF(start, end).normalized()
         found: list[tuple[str, str]] = []
         for zone in canvas._project.zones:
-            if zone.visible and zone.coordinates:
+            if canvas._project.is_shown(zone) and zone.coordinates:
                 points = [canvas.lat_lon_to_px(c.lat, c.lon) for c in zone.coordinates]
                 center = QPointF(
                     sum(point.x() for point in points) / len(points),
@@ -979,10 +1123,11 @@ class InteractionHandler(QObject):
                 if any(rect.contains(point) for point in points) or rect.contains(center):
                     found.append(("zone", str(zone.id)))
         for kp in canvas._project.keypoints:
-            if kp.visible and rect.contains(canvas.lat_lon_to_px(kp.lat, kp.lon)):
+            if canvas._project.is_shown(kp) and rect.contains(
+                    canvas.lat_lon_to_px(kp.lat, kp.lon) - QPointF(0, kp.icon_size)):
                 found.append(("keypoint", str(kp.id)))
         for ann in canvas._project.annotations:
-            if ann.visible and ann.anchor_lat is not None and ann.anchor_lon is not None:
+            if canvas._project.is_shown(ann) and ann.anchor_lat is not None and ann.anchor_lon is not None:
                 if rect.contains(canvas.lat_lon_to_px(ann.anchor_lat, ann.anchor_lon)):
                     found.append(("annotation", str(ann.id)))
         self._multi_selected = found
@@ -1123,6 +1268,8 @@ class InteractionHandler(QObject):
                 self._preview_measurement(painter, canvas)
             case ToolMode.DIMENSION:
                 self._preview_dimension(painter, canvas)
+            case ToolMode.IDENTIFY if canvas.underMouse():
+                self._preview_cursor_coords(painter, canvas)
 
     def _preview_vertex_handles(self, painter: QPainter, canvas: "TileWidget") -> None:
         zone = self._vertex_edit_zone(canvas)
@@ -1244,7 +1391,7 @@ class InteractionHandler(QObject):
             return
         lat, lon = canvas.px_to_lat_lon(pos.x(), pos.y())
         for zone in canvas._project.zones:
-            if getattr(zone, "locked", False):
+            if getattr(zone, "locked", False) or not canvas._project.is_shown(zone):
                 continue
             if self._point_in_zone(lat, lon, zone, canvas):
                 self._rotate_element_type = "zone"
@@ -1329,8 +1476,10 @@ class InteractionHandler(QObject):
         best_px: QPointF | None = None
 
         for kp in canvas._project.keypoints:
-            # Skip self
+            # Skip self and hidden points
             if self._move_element_type == "keypoint" and str(kp.id) == self._move_element_id:
+                continue
+            if not canvas._project.is_shown(kp):
                 continue
             kp_px = canvas.lat_lon_to_px(kp.lat, kp.lon)
             if kp_px is None:
@@ -1341,7 +1490,7 @@ class InteractionHandler(QObject):
                 best_px = kp_px
 
         for zone in canvas._project.zones:
-            if not zone.coordinates:
+            if not zone.coordinates or not canvas._project.is_shown(zone):
                 continue
             if self._move_element_type == "zone" and str(zone.id) == self._move_element_id:
                 continue
@@ -1387,6 +1536,24 @@ class InteractionHandler(QObject):
         snapped_lon = round(lon / spacing_lon) * spacing_lon
         snapped_px = canvas.lat_lon_to_px(snapped_lat, snapped_lon)
         return snapped_px if snapped_px else pos
+
+    def _preview_cursor_coords(self, painter: QPainter, canvas: "TileWidget") -> None:
+        """Show the lat/lon under the cursor, flipping sides near the canvas edges."""
+        x, y = self._mouse_pos.x(), self._mouse_pos.y()
+        lat, lon = canvas.px_to_lat_lon(x, y)
+        text = f"Lat: {lat:.5f}  Lon: {lon:.5f}"
+        font = QFont("Consolas", 9)
+        metrics = QFontMetricsF(font)
+        width, height = metrics.horizontalAdvance(text) + 10, metrics.height() + 6
+        left = x + 16 if x + 16 + width <= canvas.width() else x - 8 - width
+        top = y + 18 if y + 18 + height <= canvas.height() else y - 8 - height
+        rect = QRectF(left, top, width, height)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(20, 20, 20, 200))
+        painter.drawRoundedRect(rect, 4.0, 4.0)
+        painter.setPen(QColor("#ffffff"))
+        painter.setFont(font)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
     # ── Measurement preview ────────────────────────────────────────────────────
 

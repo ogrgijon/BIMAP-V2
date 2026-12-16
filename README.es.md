@@ -59,6 +59,9 @@ Conecta tus mapas con:
 ### 📡 Fuentes en tiempo real
 Representa activos en movimiento mediante fuentes REST, iconos configurables, historial de recorridos y actualización periódica.
 
+### 🌡️ Sensores
+Un asistente (**Datos externos → Añadir sensores…**) conecta marcadores con sensores reales a través de SQL o REST: muestra el valor actual en el marcador y abre una gráfica de histórico. Consulta la [guía de sensores](docs/SENSORS.es.md).
+
 ### 📄 Exportación profesional a PDF
 El compositor de mapas permite crear documentos en formatos A4, A3, Letter y Legal, con orientación, DPI, bloques de título, leyendas y tablas de referencias configurables.
 
@@ -100,7 +103,8 @@ Consulta la [guía de instalación](docs/INSTALL.md) para obtener información s
 |----------|-------------|
 | [docs/QUICK_START.md](docs/QUICK_START.md) | Guía breve para crear y exportar tu primer mapa |
 | [MANUAL.md](MANUAL.md) | Manual completo de usuario |
-| [docs/EXTENSIONS.md](docs/EXTENSIONS.md) | Extensiones HTML5 y referencia de `BIMAP_DATA` |
+| [docs/SENSORS.es.md](docs/SENSORS.es.md) | Conectar marcadores con sensores reales (SQL/REST) y ver su histórico |
+| [docs/EXTENSIONS.md](docs/EXTENSIONS.md) | Visores nativos (paneles): aspectos y opciones |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Arquitectura, tecnologías y decisiones de diseño |
 | [docs/INSTALL.md](docs/INSTALL.md) | Instalación, generación del ejecutable y CI |
 | [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) | Guía para contribuir y flujo de pull requests |
@@ -124,7 +128,7 @@ Consulta la [guía de instalación](docs/INSTALL.md) para obtener información s
 
 ## ⚠️ Estado y seguridad
 
-MerekaiBIMAP es un proyecto experimental compartido para aprendizaje y colaboración; no está preparado para producción y se distribuye sin garantía. No guardes credenciales reales en archivos `.bimap`. Abre únicamente proyectos y extensiones HTML/JavaScript de fuentes confiables: las extensiones se ejecutan al visualizarlas.
+MerekaiBIMAP es un proyecto experimental compartido para aprendizaje y colaboración; no está preparado para producción y se distribuye sin garantía. No guardes credenciales reales en archivos `.bimap`. Abre únicamente proyectos de fuentes confiables.
 
 Consulta las [notas de seguridad](docs/INSTALL.md#7-security-notes) para obtener más información.
 

@@ -45,7 +45,9 @@ from bimap.engine.tile_math import (
 )
 from bimap.ui.map_canvas.tile_fetcher import TileFetchRunnable, get_tile_cache
 from bimap.ui.map_canvas.overlay_renderer import OverlayRenderer
+from bimap.ui.map_canvas.image_overlay import ImageOverlay
 from bimap.ui.map_canvas.interaction import InteractionHandler, ToolMode
+from bimap.engine.presets import PRESET_MIME, decode_preset
 from bimap.i18n import t
 
 
@@ -71,15 +73,26 @@ class TileWidget(QWidget):
     element_move_dropped = pyqtSignal(str, str, float, float)
     add_annotation_requested = pyqtSignal(str, float, float)  # ann_type, lat, lon
     open_extension_requested = pyqtSignal(str, str)           # etype, eid
+    open_form_requested = pyqtSignal(str, str)                # etype, eid
     element_rotated = pyqtSignal(str, str, float)             # etype, eid, degrees
+    label_dragged = pyqtSignal(float, float)
+    label_moved = pyqtSignal(str, float, float)
     zone_vertices_changed = pyqtSignal(str, object)            # zone_id, coordinates
     network_status_changed = pyqtSignal(bool)                 # True = online, False = offline
     data_feature_selected = pyqtSignal(str, int)              # source_id, row_index
+    identify_requested = pyqtSignal(float, float)             # lat, lon
+    identify_feature_requested = pyqtSignal(str, int)         # source_id, row_index
     tool_changed = pyqtSignal(str)                            # effective ToolMode value
+    # kind ("marker"|"style"), preset key, lat, lon, widget x, widget y
+    preset_dropped = pyqtSignal(str, str, float, float, float, float)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMouseTracking(True)
+        self.setAcceptDrops(True)
+        # When True the marker tool stays active after each placement
+        # (used by the palette's "place several in a row" mode).
+        self.sticky_keypoint_tool: bool = False
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
 
@@ -112,8 +125,18 @@ class TileWidget(QWidget):
         # Overlay renderer — draws zones, keypoints, annotations
         self._overlay = OverlayRenderer()
 
+        # WMS image layers (parcel maps etc.): one picture per view, under the vectors
+        self._images = ImageOverlay(self)
+        self._images.updated.connect(self.update)
+        self._image_timer = QTimer(self)
+        self._image_timer.setSingleShot(True)
+        self._image_timer.setInterval(350)       # wait for the view to settle
+        self._image_timer.timeout.connect(self.refresh_images)
+
         # Interaction handler — tool modes, drawing, selection
         self._interaction = InteractionHandler(self)
+        self._interaction.identify_requested.connect(self.identify_requested)
+        self._interaction.identify_feature_requested.connect(self.identify_feature_requested)
         self._interaction.request_repaint.connect(self.update)
         self._interaction.draw_finished.connect(self._on_draw_finished)
         self._interaction.element_selected.connect(self.element_selected)
@@ -121,11 +144,16 @@ class TileWidget(QWidget):
         self._interaction.selection_box_finished.connect(self.selection_box_finished)
         self._interaction.element_move_dropped.connect(self.element_move_dropped)
         self._interaction.open_extension_requested.connect(self.open_extension_requested)
+        self._interaction.open_form_requested.connect(self.open_form_requested)
         self._interaction.element_rotated.connect(self.element_rotated)
         self._interaction.zone_vertices_changed.connect(self.zone_vertices_changed)
+        self._interaction.label_dragged.connect(self.label_dragged)
+        self._interaction.label_moved.connect(self.label_moved)
 
         # Drag state
         self._drag_start: QPoint | None = None
+        # Last cursor position while the middle button pans (None = not panning)
+        self._middle_pan_pos: QPoint | None = None
         self._drag_center_lat: float = self._center_lat
         self._drag_center_lon: float = self._center_lon
 
@@ -148,6 +176,7 @@ class TileWidget(QWidget):
 
     def set_project(self, project: Any) -> None:
         self._project = project
+        self._images.clear()
         self.set_viewport(
             project.map_state.center_lat,
             project.map_state.center_lon,
@@ -245,6 +274,13 @@ class TileWidget(QWidget):
 
     # ── Data feature selection ─────────────────────────────────────────────────
 
+    def data_layer_for(self, source_id: str):
+        """The DataLayer drawing *source_id*, or None."""
+        for layer in getattr(self._project, "data_layers", []) or []:
+            if layer.source_id == source_id:
+                return layer
+        return None
+
     def hit_test_data_layers(self, px: float, py: float) -> tuple[str, int] | None:
         """Check if the given pixel coordinates hit any visible data layer feature.
 
@@ -278,6 +314,11 @@ class TileWidget(QWidget):
 
     def set_tool(self, mode: ToolMode) -> None:
         self._interaction.set_tool(mode)
+        self.setCursor(QCursor(self._tool_cursor(mode)))
+        self.tool_changed.emit(mode.value)
+
+    @staticmethod
+    def _tool_cursor(mode: ToolMode) -> Qt.CursorShape:
         cursor_map = {
             ToolMode.SELECT: Qt.CursorShape.ArrowCursor,
             ToolMode.PAN: Qt.CursorShape.OpenHandCursor,
@@ -290,18 +331,53 @@ class TileWidget(QWidget):
             ToolMode.DRAW_TEXT: Qt.CursorShape.IBeamCursor,
             ToolMode.MAGIC_WAND: Qt.CursorShape.CrossCursor,
             ToolMode.MOVE_ELEMENT: Qt.CursorShape.SizeAllCursor,
+            ToolMode.MOVE_LABEL: Qt.CursorShape.SizeAllCursor,
             ToolMode.EDIT_VERTICES: Qt.CursorShape.CrossCursor,
             ToolMode.ROTATE_ELEMENT: Qt.CursorShape.CrossCursor,
             ToolMode.MEASURE: Qt.CursorShape.CrossCursor,
             ToolMode.DIMENSION: Qt.CursorShape.CrossCursor,
+            ToolMode.IDENTIFY: Qt.CursorShape.WhatsThisCursor,
         }
-        self.setCursor(QCursor(cursor_map.get(mode, Qt.CursorShape.ArrowCursor)))
-        self.tool_changed.emit(mode.value)
+        return cursor_map.get(mode, Qt.CursorShape.ArrowCursor)
+
+    def start_move_label(self, zone: "Zone") -> None:
+        self.set_tool(ToolMode.MOVE_LABEL)
+        self._interaction.start_move_label(zone)
+        self.setFocus()
 
     def _on_draw_finished(self, element_type: str, element: Any) -> None:
         """Return to selection mode after creating a map element."""
-        self.set_tool(ToolMode.SELECT)
+        if not (element_type == "keypoint" and self.sticky_keypoint_tool):
+            self.set_tool(ToolMode.SELECT)
         self.draw_finished.emit(element_type, element)
+
+    # ── Palette drag & drop ────────────────────────────────────────────────────
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(PRESET_MIME):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(PRESET_MIME):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if not mime.hasFormat(PRESET_MIME):
+            event.ignore()
+            return
+        decoded = decode_preset(bytes(mime.data(PRESET_MIME)).decode("utf-8", "replace"))
+        if decoded is None:
+            event.ignore()
+            return
+        pos = event.position()
+        lat, lon = self.px_to_lat_lon(pos.x(), pos.y())
+        event.acceptProposedAction()
+        self.preset_dropped.emit(decoded[0], decoded[1], lat, lon, pos.x(), pos.y())
 
     @property
     def center_lat(self) -> float:
@@ -341,6 +417,11 @@ class TileWidget(QWidget):
 
         # 1. Draw tiles
         self._paint_tiles(painter)
+
+        # 1b. WMS image layers (above the base map, below zones / points / data)
+        if self._project:
+            self._images.paint(painter, self._project, (
+                self._center_lat, self._center_lon, self._zoom, self.width(), self.height()))
 
         # 2. Draw zone/keypoint/annotation overlays
         if self._project:
@@ -428,7 +509,19 @@ class TileWidget(QWidget):
 
     # ── Tile fetching ──────────────────────────────────────────────────────────
 
+    @property
+    def image_overlay(self) -> "ImageOverlay":
+        return self._images
+
+    def refresh_images(self) -> None:
+        """(Re)request the WMS image layers for the current view."""
+        if self._project:
+            self._images.refresh(
+                self._project,
+                (self._center_lat, self._center_lon, self._zoom, self.width(), self.height()))
+
     def _refresh_tiles(self) -> None:
+        self._image_timer.start()
         tiles = visible_tiles(
             self._center_lat, self._center_lon, self._zoom,
             self.width(), self.height()
@@ -529,6 +622,14 @@ class TileWidget(QWidget):
     # ── Mouse / Keyboard events ────────────────────────────────────────────────
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        if self._middle_pan_pos is not None:
+            return  # other buttons are ignored while the middle button pans
+        if event.button() == Qt.MouseButton.MiddleButton:
+            # Temporary hand: pans with any tool without leaving it.
+            if self._drag_start is None:
+                self._middle_pan_pos = event.position().toPoint()
+                self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+            return
         self._interaction.mouse_press(event, self)
         if self._interaction.tool == ToolMode.PAN:
             self._drag_start = event.position().toPoint()
@@ -540,6 +641,12 @@ class TileWidget(QWidget):
         pos = event.position()
         lat, lon = self.px_to_lat_lon(pos.x(), pos.y())
         self.coordinates_changed.emit(lat, lon)
+
+        if self._middle_pan_pos is not None:
+            if event.buttons() & Qt.MouseButton.MiddleButton:
+                self._middle_pan_to(pos.toPoint())
+                return
+            self._end_middle_pan()  # the release never reached us
 
         if self._drag_start and self._interaction.tool == ToolMode.PAN:
             delta = event.position().toPoint() - self._drag_start
@@ -560,7 +667,38 @@ class TileWidget(QWidget):
         else:
             self._interaction.mouse_move(event, self)
 
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.update()  # drop cursor-following overlays
+        super().leaveEvent(event)
+
+    def _middle_pan_to(self, pos: QPoint) -> None:
+        # Incremental, so a wheel zoom during the drag does not make the map jump.
+        delta = pos - self._middle_pan_pos
+        self._middle_pan_pos = pos
+        self._center_lat, self._center_lon = pixel_to_lat_lon(
+            self.width() / 2 - delta.x(),
+            self.height() / 2 - delta.y(),
+            self._center_lat,
+            self._center_lon,
+            self._zoom,
+            self.width(),
+            self.height(),
+        )
+        # Shapes half drawn are held in screen pixels: move them with the map.
+        self._interaction.pan_by(QPointF(delta), QPointF(pos))
+        self._pan_debounce_timer.start(50)
+        self.update()
+
+    def _end_middle_pan(self) -> None:
+        self._middle_pan_pos = None
+        self.setCursor(QCursor(self._tool_cursor(self._interaction.tool)))
+        self.viewport_changed.emit(self._center_lat, self._center_lon, self._zoom)
+
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if (event.button() == Qt.MouseButton.MiddleButton
+                and self._middle_pan_pos is not None):
+            self._end_middle_pan()
+            return
         if self._drag_start and self._interaction.tool == ToolMode.PAN:
             self._drag_start = None
             self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
@@ -569,10 +707,18 @@ class TileWidget(QWidget):
             self._interaction.mouse_release(event, self)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self.mousePressEvent(event)  # a quick second drag, not a double click
+            return
         self._interaction.mouse_double_click(event, self)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         delta = event.angleDelta().y()
+        # Pressing the wheel often tilts or nudges it: that must not zoom. A tilt
+        # has no vertical delta at all.
+        if delta == 0 or event.buttons() & Qt.MouseButton.MiddleButton:
+            event.accept()
+            return
         provider_max = TILE_PROVIDERS.get(self._tile_provider, {}).get("max_zoom", MAX_ZOOM)
         scale_max = self._max_zoom_for_10m()
         effective_max = min(provider_max, scale_max)
@@ -658,19 +804,16 @@ class TileWidget(QWidget):
         point = QPointF(px, py)
         # Annotations are rendered above the other map elements.
         for ann in reversed(self._project.annotations):
-            if ann.visible and self._interaction._point_in_annotation(point, ann, self):
+            if self._project.is_shown(ann) and self._interaction._point_in_annotation(point, ann, self):
                 return "annotation", str(ann.id)
         # Keypoints first (small click target)
-        for kp in self._project.keypoints:
-            kp_px = self.lat_lon_to_px(kp.lat, kp.lon)
-            dx = kp_px.x() - px
-            dy = kp_px.y() - py
-            if _math.sqrt(dx * dx + dy * dy) <= kp.icon_size + 4:
-                return "keypoint", str(kp.id)
+        kp = self._interaction._keypoint_at(point, self)
+        if kp is not None:
+            return "keypoint", str(kp.id)
         # Then zones
         lat, lon = self.px_to_lat_lon(px, py)
         for zone in self._project.zones:
-            if self._interaction._point_in_zone(lat, lon, zone, self):
+            if self._project.is_shown(zone) and self._interaction._point_in_zone(lat, lon, zone, self):
                 return "zone", str(zone.id)
         return "", ""
 
@@ -731,6 +874,10 @@ class TileWidget(QWidget):
             )
         act_edit     = menu.addAction(t("✏  Edit…"))
         act_move     = menu.addAction(t("↔  Move"))
+        act_move_label = None
+        if hit_type == "zone" and element is not None and element.label.text:
+            act_move_label = menu.addAction(t("🏷  Move Label"))
+            act_move_label.setEnabled(not element.locked)
         if has_forms:
             act_edit_info = menu.addAction(t("📝  Edit Info…"))
         else:
@@ -740,6 +887,12 @@ class TileWidget(QWidget):
             act_open_ext = menu.addAction(t("Open Data Viewer"))
         else:
             act_open_ext = None
+        act_sensor = None
+        sensor_ids = {str(s.id) for s in self._project.data_sources
+                      if s.connection.get("sensor") == "1"} if self._project else set()
+        if hit_type == "keypoint" and element is not None and any(
+                b.source_id in sensor_ids for b in element.metadata_bindings.values()):
+            act_sensor = menu.addAction(t("📈  Sensor history…"))
         if hit_type == "keypoint":
             act_to_zone = menu.addAction(t("⬡  Convert to Zone by Color…"))
         else:
@@ -755,12 +908,16 @@ class TileWidget(QWidget):
             self.context_action_requested.emit("edit", hit_type, hit_id)
         elif chosen == act_move:
             self.context_action_requested.emit("move", hit_type, hit_id)
+        elif act_move_label and chosen == act_move_label:
+            self.context_action_requested.emit("move_label", hit_type, hit_id)
         elif act_edit_info and chosen == act_edit_info:
             self.context_action_requested.emit("edit_info", hit_type, hit_id)
         elif chosen == act_metadata:
             self.context_action_requested.emit("view_metadata", hit_type, hit_id)
         elif act_open_ext and chosen == act_open_ext:
             self.context_action_requested.emit("open_extension", hit_type, hit_id)
+        elif act_sensor and chosen == act_sensor:
+            self.context_action_requested.emit("sensor_history", hit_type, hit_id)
         elif act_to_zone and chosen == act_to_zone:
             self._convert_keypoint_to_zone(hit_id)
 
@@ -881,6 +1038,10 @@ class TileWidget(QWidget):
         self.draw_finished.emit("zone", zone)
 
     def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape and self.sticky_keypoint_tool:
+            self.set_tool(ToolMode.SELECT)   # leaves "place several" mode
+        elif event.key() == Qt.Key.Key_Escape and self._interaction.tool == ToolMode.MOVE_LABEL:
+            self.set_tool(ToolMode.SELECT)
         self._interaction.key_press(event, self)
 
     def closeEvent(self, event) -> None:

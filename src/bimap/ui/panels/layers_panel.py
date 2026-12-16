@@ -5,8 +5,8 @@ from __future__ import annotations
 import csv
 from typing import Any
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QFont
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QFont
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
@@ -15,9 +15,9 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMenu,
     QMessageBox,
-    QPushButton,
     QSlider,
     QSplitter,
+    QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -34,34 +34,30 @@ _ROLE = Qt.ItemDataRole.UserRole
 class _LayerTree(QTreeWidget):
     """QTreeWidget that intercepts drops to handle layer reassignment."""
 
-    item_layer_changed = pyqtSignal(str, str, str)  # etype, eid, new_layer_name
+    items_dropped = pyqtSignal(list, str)  # [(etype, eid)], new_layer_name
+
+    def selected_elements(self, fallback: QTreeWidgetItem | None) -> list[tuple[str, str]]:
+        """The selected element rows, or just *fallback* if it is not one of them."""
+        items = self.selectedItems()
+        if fallback is not None and fallback not in items:
+            items = [fallback]
+        data = (item.data(0, _ROLE) for item in items)
+        return [d for d in data if d and d[0] != "_layer"]
 
     def dropEvent(self, event) -> None:  # type: ignore[override]
-        dragged = self.currentItem()
-        if dragged is None:
-            event.ignore()
-            return
-        d = dragged.data(0, _ROLE)
-        if not d or d[0] == "_layer":
-            event.ignore()
-            return
-        etype, eid = d
-
-        # Find the layer item under the drop position
-        drop_pos = event.position().toPoint()
-        target = self.itemAt(drop_pos)
-        if target is None:
-            event.ignore()
-            return
-        while target.parent() is not None:
+        # Never let Qt move the rows itself: after a "move" drop it deletes the
+        # selected rows, which by then are the rebuilt ones, so the element
+        # vanished from the list. The model changes and the tree is rebuilt.
+        event.setDropAction(Qt.DropAction.IgnoreAction)
+        event.accept()
+        elements = self.selected_elements(self.currentItem())
+        target = self.itemAt(event.position().toPoint())
+        while target is not None and target.parent() is not None:
             target = target.parent()
-        layer_data = target.data(0, _ROLE)
-        if not layer_data or layer_data[0] != "_layer":
-            event.ignore()
+        if not elements or target is None:
             return
-
-        self.item_layer_changed.emit(etype, eid, layer_data[1])
-        event.accept()  # caller calls refresh() — don't let Qt re-order raw items
+        layer_name = target.data(0, _ROLE)[1]
+        QTimer.singleShot(0, lambda: self.items_dropped.emit(elements, layer_name))
 
 
 class LayersPanel(QWidget):
@@ -76,6 +72,9 @@ class LayersPanel(QWidget):
     layer_visibility_changed(layer_name, visible)
     layer_add_requested()
     layer_remove_requested(layer_name)
+    layer_rename_requested(layer_name)
+    active_layer_requested(layer_name)
+    elements_layer_changed([(element_type, id_str)], layer_name)
     """
 
     element_selected = pyqtSignal(str, str)
@@ -86,14 +85,18 @@ class LayersPanel(QWidget):
     layer_add_requested = pyqtSignal()
     layer_remove_requested = pyqtSignal(str)
     element_action_requested = pyqtSignal(str, str, str)  # action, etype, eid
-    element_layer_changed = pyqtSignal(str, str, str)     # etype, eid, new_layer
+    elements_layer_changed = pyqtSignal(list, str)        # [(etype, eid)], new_layer
+    active_layer_requested = pyqtSignal(str)
+    layer_rename_requested = pyqtSignal(str)
     data_layer_visibility_changed = pyqtSignal(str, bool) # data_layer_id, visible
     data_layer_opacity_changed = pyqtSignal(str, float)   # data_layer_id, opacity
     data_layer_edit_requested = pyqtSignal(str)           # source_id
+    data_layer_action_requested = pyqtSignal(str, str)    # inspect|go_to|refresh|style|remove, source_id
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._project: Any = None
+        self._toggled_layer: str | None = None
         self._setup_ui()
 
     # ── UI setup ──────────────────────────────────────────────────────────────
@@ -107,8 +110,20 @@ class LayersPanel(QWidget):
         header = QLabel(t("Layers"))
         header.setStyleSheet("font-weight: bold; padding: 2px;")
         header_row.addWidget(header, 1)
+        btn_add = QToolButton()
+        btn_add.setText(t("+ Layer"))
+        btn_add.setToolTip(t("Add a new layer"))
+        btn_add.setStyleSheet("padding: 4px 10px;")
+        btn_add.clicked.connect(lambda _checked=False: self.layer_add_requested.emit())
+        header_row.addWidget(btn_add)
         header_row.addWidget(create_help_button(self, self._show_help))
         layout.addLayout(header_row)
+
+        self._active_label = QLabel()
+        self._active_label.setWordWrap(True)
+        self._active_label.setStyleSheet("color: #4fa3ff; padding: 0 2px;")
+        self._active_label.setToolTip(t("Click a layer name to draw on it"))
+        layout.addWidget(self._active_label)
 
         # ── Splitter: regular layers (top) + data layers (bottom) ─────────── #
         splitter = QSplitter(Qt.Orientation.Vertical)
@@ -128,25 +143,14 @@ class LayersPanel(QWidget):
         self._tree.setDropIndicatorShown(True)
         self._tree.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self._tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self._tree.setToolTip(t("Check layers and elements to show or hide them; right-click for actions"))
+        self._tree.setToolTip(t("Click a layer to make it active; checkboxes show or hide; right-click for actions"))
         self._tree.itemClicked.connect(self._on_item_clicked)
         self._tree.itemSelectionChanged.connect(self._on_selection_changed)
         self._tree.itemChanged.connect(self._on_item_changed)
         self._tree.customContextMenuRequested.connect(self._on_context_menu)
-        self._tree.item_layer_changed.connect(self.element_layer_changed)
+        self._tree.itemDoubleClicked.connect(self._on_item_double_clicked)
+        self._tree.items_dropped.connect(self.elements_layer_changed)
         top_layout.addWidget(self._tree)
-
-        row1 = QHBoxLayout()
-        btn_add = QPushButton(t("+ Layer"))
-        btn_add.setToolTip(t("Add a new layer"))
-        btn_add.clicked.connect(self.layer_add_requested)
-        row1.addWidget(btn_add)
-        top_layout.addLayout(row1)
-
-        btn_csv = QPushButton(t("Export Layer CSV…"))
-        btn_csv.setToolTip(t("Export elements of the selected layer to CSV"))
-        btn_csv.clicked.connect(self._on_export_csv)
-        top_layout.addWidget(btn_csv)
 
         splitter.addWidget(top_widget)
 
@@ -181,6 +185,10 @@ class LayersPanel(QWidget):
         self._data_tree.itemChanged.connect(self._on_data_item_changed)
         self._data_tree.customContextMenuRequested.connect(self._on_data_layer_context_menu)
         bottom_layout.addWidget(self._data_tree)
+        self._data_hint = QLabel(t("Data you add appears here. Start from the 📊 Data panel."))
+        self._data_hint.setWordWrap(True)
+        self._data_hint.setStyleSheet("color: #8a8a8a; font-size: 11px;")
+        bottom_layout.addWidget(self._data_hint)
 
         splitter.addWidget(bottom_widget)
         # Give bottom a reasonable initial fraction of space
@@ -201,6 +209,13 @@ class LayersPanel(QWidget):
         """Rebuild the entire tree from *project*."""
         self._project = project
 
+        collapsed = {
+            item.data(0, _ROLE)[1]
+            for i in range(self._tree.topLevelItemCount())
+            if (item := self._tree.topLevelItem(i)) and not item.isExpanded()
+        }
+        selected = {item.data(0, _ROLE) for item in self._tree.selectedItems()}
+        scroll = self._tree.verticalScrollBar().value()
         self._tree.blockSignals(True)
         self._tree.clear()
 
@@ -226,30 +241,37 @@ class LayersPanel(QWidget):
 
         bold = QFont()
         bold.setBold(True)
+        active = project.current_layer
+        self._active_label.setText(t("✏ Drawing on layer: {layer}").format(layer=active))
 
         for layer_name, elements in layer_elements.items():
-            layer_item = QTreeWidgetItem([layer_name])
+            is_active = layer_name == active
+            title = f"{layer_name}  ({len(elements)})"
+            layer_item = QTreeWidgetItem([f"✏ {title}" if is_active else title])
             layer_item.setData(0, _ROLE, ("_layer", layer_name))
             visible = layer_visible.get(layer_name, True)
             layer_item.setCheckState(0, Qt.CheckState.Checked if visible else Qt.CheckState.Unchecked)
             layer_item.setFlags(
-                layer_item.flags()
-                | Qt.ItemFlag.ItemIsUserCheckable
-                | Qt.ItemFlag.ItemIsEnabled
+                (layer_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                & ~Qt.ItemFlag.ItemIsDragEnabled
             )
-            layer_item.setFont(0, bold)
+            if is_active:
+                layer_item.setFont(0, bold)
+                layer_item.setBackground(0, QColor(79, 163, 255, 70))
+                layer_item.setToolTip(0, t("Active layer: new elements are added here"))
             self._tree.addTopLevelItem(layer_item)
-            layer_item.setExpanded(True)
+            layer_item.setExpanded(layer_name not in collapsed)
 
             for etype, elem in elements:
                 if etype == "zone":
                     label = elem.name
                 elif etype == "keypoint":
-                    label = elem.info_card.title or "Pin"
+                    label = elem.info_card.title or t("Marker")
                 else:
                     label = (elem.content[:30] if elem.content else "") or str(elem.ann_type)
 
-                child = QTreeWidgetItem([f"  {label}"])
+                icon = {"zone": "🟦", "keypoint": "📍", "annotation": "💬"}[etype]
+                child = QTreeWidgetItem([f"{icon}  {label}"])
                 child.setData(0, _ROLE, (etype, str(elem.id)))
                 child.setCheckState(
                     0,
@@ -260,8 +282,13 @@ class LayersPanel(QWidget):
                     | Qt.ItemFlag.ItemIsUserCheckable
                     | Qt.ItemFlag.ItemIsEnabled
                 )
+                if not visible:
+                    child.setForeground(0, QColor("#8a8a8a"))
                 layer_item.addChild(child)
+                if (etype, str(elem.id)) in selected:
+                    child.setSelected(True)
 
+        self._tree.verticalScrollBar().setValue(scroll)
         self._tree.blockSignals(False)
 
         # ── Data Layers section (separate tree) ──────────────────────────────
@@ -296,6 +323,32 @@ class LayersPanel(QWidget):
             self._data_tree.setItemWidget(item, 1, opacity_slider)
 
         self._data_tree.blockSignals(False)
+        self._data_hint.setVisible(not dl_list)
+
+    def sync_data_layers(self, project: Any) -> None:
+        """Update checks and sliders in place (used by undo/redo)."""
+        by_id = {dl.id: dl for dl in getattr(project, "data_layers", [])}
+        self._data_tree.blockSignals(True)
+        for i in range(self._data_tree.topLevelItemCount()):
+            item = self._data_tree.topLevelItem(i)
+            layer = by_id.get(item.data(0, _ROLE)[1])
+            if layer is None:
+                continue
+            item.setCheckState(
+                0, Qt.CheckState.Checked if layer.visible else Qt.CheckState.Unchecked)
+            slider = self._data_tree.itemWidget(item, 1)
+            percent = int(round(layer.opacity * 100))
+            if slider and slider.value() != percent:
+                slider.blockSignals(True)
+                slider.setValue(percent)
+                slider.setToolTip(f"{percent}%")
+                slider.blockSignals(False)
+        self._data_tree.blockSignals(False)
+
+    def _on_item_double_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
+        data = item.data(0, _ROLE)
+        if data and data[0] != "_layer":
+            self.element_action_requested.emit("go_to", data[0], data[1])
 
     def _on_opacity_changed(self, layer_id: str, value: int) -> None:
         """Called when an opacity slider is moved."""
@@ -312,6 +365,12 @@ class LayersPanel(QWidget):
                     slider.setToolTip(f"{value}%")
                 break
         self.data_layer_opacity_changed.emit(layer_id, opacity)
+
+    def expand_layer(self, layer_name: str) -> None:
+        for i in range(self._tree.topLevelItemCount()):
+            item = self._tree.topLevelItem(i)
+            if item.data(0, _ROLE)[1] == layer_name:
+                item.setExpanded(True)
 
     def select_element(self, element_type: str, element_id: str) -> None:
         """Programmatically highlight an element row in the tree."""
@@ -351,7 +410,12 @@ class LayersPanel(QWidget):
         if item is None:
             return
         data = item.data(0, _ROLE)
-        if data and data[0] not in ("_layer",):
+        if data and data[0] == "_layer":
+            # Ticking the checkbox also counts as a click; it must not activate.
+            if data[1] != self._toggled_layer:
+                self.active_layer_requested.emit(data[1])
+            return
+        if data:
             if len(self._tree.selectedItems()) > 1:
                 # The selection-changed signal owns multi-selection. Emitting
                 # a single-item selection here would immediately collapse it
@@ -397,10 +461,19 @@ class LayersPanel(QWidget):
         if not source_id:
             return
         menu = QMenu(self)
-        act_edit = menu.addAction(t("✏  Edit Source…"))
-        chosen = menu.exec(self._data_tree.mapToGlobal(pos))
-        if chosen == act_edit:
-            self.data_layer_edit_requested.emit(source_id)
+        for label, action in ((t("🔬  Inspect…"), "inspect"), (t("🎯  Go to"), "go_to"),
+                              (t("⟳ Refresh"), "refresh")):
+            menu.addAction(
+                label, lambda a=action: self.data_layer_action_requested.emit(a, source_id))
+        menu.addAction(
+            t("🎨  Style…"), lambda: self.data_layer_action_requested.emit("style", source_id))
+        menu.addAction(
+            t("✏  Edit Source…"), lambda: self.data_layer_edit_requested.emit(source_id))
+        menu.addSeparator()
+        menu.addAction(
+            t("🗑  Remove…"),
+            lambda: self.data_layer_action_requested.emit("remove", source_id))
+        menu.exec(self._data_tree.viewport().mapToGlobal(pos))
 
     def _on_item_changed(self, item: QTreeWidgetItem | None, _column: int) -> None:
         if item is None:
@@ -411,26 +484,14 @@ class LayersPanel(QWidget):
         kind, id_or_name = data
         visible = item.checkState(0) == Qt.CheckState.Checked
         if kind == "_layer":
+            self._toggled_layer = id_or_name
+            QTimer.singleShot(0, self._clear_toggled_layer)
             self.layer_visibility_changed.emit(id_or_name, visible)
         else:
             self.element_visibility_changed.emit(kind, id_or_name, visible)
 
-    def _on_remove_layer(self) -> None:
-        item = self._tree.currentItem()
-        if item is None:
-            return
-        # Navigate to the top-level layer item if a child is selected
-        parent = item.parent()
-        if parent is not None:
-            item = parent
-        data = item.data(0, _ROLE)
-        if not data or data[0] != "_layer":
-            return
-        layer_name = data[1]
-        if layer_name == "Default":
-            QMessageBox.warning(self, "Cannot Remove", "The 'Default' layer cannot be removed.")
-            return
-        self.layer_remove_requested.emit(layer_name)
+    def _clear_toggled_layer(self) -> None:
+        self._toggled_layer = None
 
     def _on_context_menu(self, pos) -> None:
         """Right-click context menu for layers (remove) and elements (go_to/edit/remove/update)."""
@@ -443,9 +504,19 @@ class LayersPanel(QWidget):
         menu = QMenu(self)
         if d[0] == "_layer":
             layer_name = d[1]
+            act_active = menu.addAction(t("✏  Set as active layer"))
+            act_rename = menu.addAction(t("Rename Layer…"))
+            act_rename.setEnabled(layer_name != "Default")
+            act_csv = menu.addAction(t("Export Layer CSV…"))
             act_remove = menu.addAction(t("🗑  Remove Layer…"))
-            chosen = menu.exec(self._tree.mapToGlobal(pos))
-            if chosen == act_remove:
+            chosen = menu.exec(self._tree.viewport().mapToGlobal(pos))
+            if chosen == act_active:
+                self.active_layer_requested.emit(layer_name)
+            elif chosen == act_rename:
+                self.layer_rename_requested.emit(layer_name)
+            elif chosen == act_csv:
+                self._export_layer_csv(layer_name)
+            elif chosen == act_remove:
                 if layer_name == "Default":
                     QMessageBox.warning(self, t("Cannot Remove"),
                                         t("The 'Default' layer cannot be removed."))
@@ -453,14 +524,25 @@ class LayersPanel(QWidget):
                 self.layer_remove_requested.emit(layer_name)
         else:
             etype, eid = d
-            selected = []
-            for selected_item in self._tree.selectedItems():
-                selected_data = selected_item.data(0, _ROLE)
-                if selected_data and selected_data[0] != "_layer":
-                    selected.append(selected_data)
+            selected = self._tree.selected_elements(None)
+            to_move = self._tree.selected_elements(item)
             act_goto   = menu.addAction(t("🎯  Go to"))
             act_edit   = menu.addAction(t("✏  Edit…"))
-            act_update = menu.addAction(t("🔄  Update"))
+            # Only elements bound to a data source have something to update.
+            act_update = None
+            attr = {"zone": "zones", "keypoint": "keypoints",
+                    "annotation": "annotations"}.get(etype, "")
+            element = next(
+                (e for e in getattr(self._project, attr, []) if str(e.id) == eid), None)
+            if getattr(element, "data_binding", None):
+                act_update = menu.addAction(t("🔄  Update"))
+            move_menu = menu.addMenu(t("Move to layer"))
+            current = item.parent().data(0, _ROLE)[1]
+            for layer in getattr(self._project, "layers", []):
+                action = move_menu.addAction(
+                    layer.name, lambda _checked=False, name=layer.name:
+                    self.elements_layer_changed.emit(to_move, name))
+                action.setEnabled(layer.name != current or len(to_move) > 1)
             menu.addSeparator()
             act_remove = menu.addAction(t("🗑  Remove…"))
             act_fuse = None
@@ -477,7 +559,9 @@ class LayersPanel(QWidget):
                 menu.insertSeparator(act_remove)
                 act_fuse = QAction(t("Fuse Selected Lines"), menu)
                 menu.insertAction(act_remove, act_fuse)
-            chosen = menu.exec(self._tree.mapToGlobal(pos))
+            chosen = menu.exec(self._tree.viewport().mapToGlobal(pos))
+            if chosen is None:
+                return
             if act_fuse is not None and chosen == act_fuse:
                 self.element_action_requested.emit("fuse", "", "")
             elif chosen == act_goto:
@@ -489,27 +573,12 @@ class LayersPanel(QWidget):
             elif chosen == act_remove:
                 self.element_action_requested.emit("remove", etype, eid)
 
-    def _on_export_csv(self) -> None:
-        """Export elements of the currently selected layer to CSV."""
-        item = self._tree.currentItem()
-        if item is None:
-            QMessageBox.information(self, "No Selection", "Select a layer first.")
-            return
-        parent = item.parent()
-        if parent is not None:
-            item = parent
-        data = item.data(0, _ROLE)
-        if not data or data[0] != "_layer":
-            QMessageBox.information(self, "No Layer", "Select a layer node to export.")
-            return
-        self._export_layer_csv(data[1])
-
     def _export_layer_csv(self, layer_name: str) -> None:
         if self._project is None:
             return
         path, _ = QFileDialog.getSaveFileName(
             self,
-            f"Export '{layer_name}' to CSV",
+            t("Export Layer CSV…"),
             f"{layer_name}.csv",
             "CSV Files (*.csv)",
         )
@@ -608,9 +677,10 @@ class LayersPanel(QWidget):
                 writer.writeheader()
                 writer.writerows(rows)
         except OSError as exc:
-            QMessageBox.critical(self, "Export Failed", str(exc))
+            QMessageBox.critical(self, t("Export Failed"), str(exc))
             return
 
         QMessageBox.information(
-            self, "CSV Exported", f"Exported {len(rows)} element(s) to:\n{path}"
+            self, t("CSV Exported"),
+            t("Exported {n} element(s) to:\n{path}").format(n=len(rows), path=path)
         )

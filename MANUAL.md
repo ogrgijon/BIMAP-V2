@@ -1,6 +1,6 @@
 # MerekaiBIMAP — User Manual
 
-**Version 2.1.0 · March 2026**
+**Version 2.2.0 · December 2026**
 
 > MerekaiBIMAP is a Python + PyQt6 desktop application for designing presentation-quality PDF maps enriched with business data. It unifies map design, geospatial data integration, and professional export in a single workflow.
 
@@ -22,8 +22,9 @@
 10. [Properties Panel](#10-properties-panel)
 11. [Metadata & Data Binding](#11-metadata--data-binding)
 12. [Data Sources](#12-data-sources)
+    - [12A. Sensors (live values & history)](#12a-sensors)
 13. [Live Feeds](#13-live-feeds)
-14. [Forms & Extensions](#14-forms--extensions)
+14. [Forms & Viewers](#14-forms--viewers)
 15. [Style Presets](#15-style-presets)
 16. [Keynotes](#16-keynotes)
 17. [Measurement Tool](#17-measurement-tool)
@@ -108,7 +109,7 @@ On first launch, MerekaiBIMAP creates the following directories in your home fol
 | Panel | Location | Purpose |
 |-------|----------|---------|
 | **Tool Bar** | Top row | Switch drawing/editing modes |
-| **Search Bar** | Second row | Geocode locations, switch tile provider, zoom |
+| **Search controls** | Status bar, left of Lat/Lon | Geocode locations, switch tile provider |
 | **Map Canvas** | Centre | Interactive OSM map with element overlays |
 | **Layers Panel** | Left sidebar | Tree view of all elements by layer |
 | **Properties** | Right tabs | Edit style and metadata of selected element |
@@ -154,24 +155,25 @@ Restore with **File → Import Data Backup…**.
 | Action | Result |
 |--------|--------|
 | Left-click + drag | Pan map |
+| Press wheel (middle button) + drag | Temporary hand: pans with any tool, then returns to it |
 | Scroll wheel | Zoom in/out (centred on cursor) |
 | `+` / `-` keys | Zoom in/out by one level |
 | Double-click | Zoom in to that point |
-| Search bar `+`/`-` buttons | Zoom controls |
+| Toolbar `+`/`-` buttons | Zoom controls |
 
 ### Tile Provider
 
-Use the **tile provider dropdown** in the search bar to switch between:
+Use the **tile provider dropdown** in the status bar to switch between:
 
 - **OSM Standard** — OpenStreetMap default
-- **CartoDB Light** — Minimal light-grey basemap
-- **CartoDB Dark** — Dark basemap for high contrast overlays
+- **Esri World Imagery** — Satellite imagery, no API key
+- **Esri World Street Map** — Detailed street basemap, no API key
 - **OpenTopoMap** — Topographic contour map
 - **Custom TMS** — Enter your own tile server URL template
 
 ### Location Search
 
-Type an address in the **🔍 Search location…** bar and press Enter. MerekaiBIMAP geocodes via Nominatim (OpenStreetMap) and pans the map to the result.
+Type an address in the **🔍 Search location…** box (status bar) and press Enter. MerekaiBIMAP geocodes via Nominatim (OpenStreetMap) and pans the map to the result.
 
 Alternatively use **Map → Search Location…** (Ctrl+F) or **Map → Place by Coordinates…** (Ctrl+G) to jump to specific lat/lon coordinates.
 
@@ -199,7 +201,7 @@ Select a tool from the **Tool Bar** or the **Edit** menu:
 | Draw Polygon Zone | Ctrl+Shift+P | Click vertices; right-click or double-click to close |
 | Draw Rectangle Zone | Ctrl+Shift+R | Click and drag to define rectangle |
 | Draw Circle Zone | Ctrl+Shift+C | Click centre, drag to set radius |
-| Place Keypoint | Ctrl+Shift+K | Click once to drop a pin |
+| Place Keypoint | Ctrl+Shift+K | Pick a type in the catalogue, then click to place it (Esc to stop) |
 | Place Text Annotation | Ctrl+Shift+T | Click once to place a text box |
 | Magic Wand (Lasso) | — | Drag boundary to select multiple zones in bulk |
 | Edit Vertices | V | Right-click a zone and choose Edit, or select this tool and click a zone |
@@ -272,6 +274,8 @@ Zones are coloured geographic areas drawn on the map. They can be polygons, rect
 | Background Color | Hex picker (transparent if empty) |
 | Offset X / Y | Fine-tune label position in canvas pixels |
 
+To place the label with the mouse, right-click the zone or line and choose **Move Label**, then drag. Offset X / Y update as you move; press Esc to finish. Each drag can be undone.
+
 #### Geometry
 
 | Field | Applies To | Description |
@@ -291,8 +295,9 @@ Keypoints are pin markers placed at specific geographic coordinates, typically r
 
 ### Placing a Keypoint
 
-1. Select **Place Keypoint** tool (Ctrl+Shift+K)
-2. Click on the map at the desired location
+1. Select **Place Keypoint** tool (Ctrl+Shift+K). The **Key Point Catalogue** opens.
+2. Choose a type (from the project or any preset pack), or **Generic point** for a plain pin
+3. Click on the map. With a type selected you can place several in a row; press Esc to stop
 
 Or use **Map → Place by Coordinates…** (Ctrl+G) to enter exact lat/lon values.
 
@@ -557,13 +562,49 @@ A status indicator shows: ✓ OK or ✗ Error with the error message.
 
 ---
 
+## 12A. Sensors
+
+Show the **current reading** of a real sensor on a marker and open its **history chart**. The full guide, with examples, a five-minute demo and troubleshooting, is in [docs/SENSORS.md](docs/SENSORS.md) ([español](docs/SENSORS.es.md)).
+
+BIMAP reads from a **SQL database** or a **REST API** where your collector (Node-RED, Telegraf, an IoT platform…) already stores the readings; it does not connect to MQTT/LoRa/Modbus devices directly. Because BIMAP is not open all day, the recommended setup keeps the history in the source so it has no gaps.
+
+### Add sensors (wizard)
+
+**External Data → Add sensors…**, then:
+
+| Step | What you do |
+|------|-------------|
+| 1. Data source | Choose SQL or REST, enter the connection and query/URL, press **Test connection** |
+| 2. Columns | Pick the sensor-id, value and (optional) timestamp columns; set label, unit and what to show (latest, sum, average, count) |
+| 3. Markers | Tick the markers that are sensors and choose each one's sensor id (a marker named like a sensor id is matched automatically) |
+| 4. History | Read it from the source (recommended), record it locally while BIMAP is open, or keep only the latest value |
+
+The **?** button of the wizard explains the current step. The whole setup is a single undo step.
+
+### Using the readings
+
+| Task | How |
+|------|-----|
+| See the current value | Right-click the marker → **View Metadata…** (e.g. `Temperature (°C)`) |
+| See the history | Right-click the marker → **📈 Sensor history…** (ranges 1 h – all; last / min / max / average) |
+| Edit, refresh or remove the source | **Data Sources** panel, like any other source |
+| Add another measure to the same markers | Run the wizard again with another query and label |
+
+### Good to know
+
+- Only `SELECT` queries are accepted; history parameters are bound, never pasted into the SQL.
+- The SQL connection string is stored in the system keychain. A REST Bearer token is stored in the project file.
+- Every source row needs a sensor id. There are no alerts or threshold colours yet.
+
+---
+
 ## 13. Live Feeds
 
 Live Feeds display real-time moving positions on the map (vehicles, people, devices, etc.).
 
 ### Adding a Live Feed
 
-Data → Live Feeds → add_live_feed…
+External Data → Advanced… → Add Live Feed…
 
 | Setting | Description |
 |---------|-------------|
@@ -609,32 +650,33 @@ MerekaiBIMAP includes built-in presets for common feeds:
 
 ---
 
-## 14. Forms & Extensions
+## 14. Forms & Viewers
 
-### Form Designer
+### Where to find them
 
-**Data → Form Designer…**
+**Viewers → Forms…** and **Viewers → Viewer Manager…**
 
-Create custom input forms that can be filled in for any zone or keypoint. Filled values are saved directly to the element's metadata.
+The flow is: **a form asks → the element stores the answers → a viewer shows them**. With **learning mode** on, both windows also show XP and four steps (create a form, use it, create a viewer, show it).
 
-#### Field Types
+Select a zone or keypoint on the map *before* opening a window to assign a form or a viewer to it from there. Changes apply on **Save** and can be undone with Ctrl+Z.
 
-| Type | Description |
+### Forms (collect data)
+
+| Question type | Description |
 |------|-------------|
-| Text | Single-line text input |
-| Number | Numeric input with optional range |
-| Dropdown | Select from predefined options |
-| Checkbox | Boolean true/false |
+| Short text | Single-line text input |
+| Number | Numeric input |
+| Choice list | Select from predefined options |
+| Yes / No | Boolean true/false |
 | Date | Date picker |
-| TextArea | Multi-line text |
+| Long text | Multi-line text |
 
 #### Creating a Form
 
-1. Open Form Designer
-2. Click **+ New Form** and enter a name
-3. Add fields with label, type, required flag, and default value
-4. Set **Target**: Zone, Keypoint, or Both
-5. Save the form
+1. Click **➕ New Form** (empty, General Information, Inspection or Incident)
+2. Add questions with the type buttons; reorder with ▲ ▼, remove with ✕
+3. Choose where it is used: Zone, Keypoint, or both
+4. Check the live preview, then click **Save**
 
 #### Filling a Form
 
@@ -645,34 +687,31 @@ Create custom input forms that can be filled in for any zone or keypoint. Filled
 5. Enter values in the dialog — the metadata table updates in real-time as you type
 6. Click OK to save
 
-### Extensions (HTML5 Viewer Components)
+### Viewers (native panels)
 
-Zones and keypoints can have a custom HTML5/CSS/JavaScript widget attached.
+Zones and keypoints can show their data in a viewer: a card, table or chart drawn
+by the application itself. No HTML or JavaScript is involved.
 
-**Use cases:** custom info cards, embedded charts, 3D model viewer, iframes, etc.
+#### Viewer Manager (show data)
 
-#### Managing the Extension Library
+1. Click **➕ New Viewer**
+2. Pick a look: Card, Table, Bars, Gauge, Lines, Donut or Radar
+3. Optionally set a title, the values to show and the gauge range
+4. Press **Preview**, optionally using sample data from one of your forms
+5. Click **Use on “element”**, then **Save**
 
-**Data → Manage Extensions…**
-
-- Save reusable HTML templates with a name
-- Edit or delete library entries
-
-#### Attaching an Extension
+#### Attaching a Viewer
 
 1. Select a zone or keypoint
-2. In the Metadata tab, click **Set Extension…** / **Edit Extension…**
-3. Choose a library template or select *Custom (open editor)*
-4. Write or paste HTML in the code editor
-5. Click OK to save
+2. In the Inspector, choose the viewer under **Form and viewer**, or press **Edit viewer…**
+3. Click OK to save
 
-#### Viewing an Extension
+#### Opening a Viewer
 
-Click **Open Viewer** in the Metadata tab to open the HTML component in an interactive modal window.
+Click **Open Data Viewer** in the Inspector to see the element's current data.
 
-> **Security:** HTML/JavaScript extensions execute when previewed or viewed and may send
-> data available to the extension over the network. Open only projects and extensions
-> from sources you trust.
+> **Note:** viewers saved as custom HTML/JavaScript by older versions are never run;
+> pick a look to replace them.
 
 ---
 
@@ -919,13 +958,13 @@ Optional text block with free description, title, and author, placed above or be
 | `data_sources` | Connection configs (CSV, SQL, REST, GeoJSON) |
 | `pdf_layout` | Composer page, title block, legend settings |
 | `style_presets` | Named style templates |
-| `extension_library` | HTML5 viewer component templates |
+| `extension_library` | Native viewer (panel) templates |
 | `form_designs` | Custom form definitions |
 | `live_layers` | Live feed configurations |
 | `map_state` | Last viewport (centre, zoom, rotation, tile provider) |
 | `bookmarks` | Saved viewports |
 
-> ⚠️ **Security note:** Project files are plaintext JSON. Do not store database passwords or API tokens in projects shared with untrusted recipients. HTML/JavaScript extensions execute when viewed, so only open projects and extensions from sources you trust.
+> ⚠️ **Security note:** Project files are plaintext JSON. Do not store database passwords or API tokens in projects shared with untrusted recipients.
 
 ### Backup File (`.bimap.zip`)
 

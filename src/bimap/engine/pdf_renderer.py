@@ -29,7 +29,7 @@ from bimap.i18n import t
 from bimap.config import PDF_PAGE_SIZES_MM as _PAGE_SIZE_MM
 
 
-def render_pdf(project: Project, output_path: str) -> None:
+def render_pdf(project: Project, output_path: str, extras: dict | None = None) -> None:
     """Main entry: render project to output_path (.pdf) using QPdfWriter."""
     if os.name != "nt" and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -59,12 +59,13 @@ def render_pdf(project: Project, output_path: str) -> None:
     painter = QPainter(writer)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-    _render_page(painter, project, pw, ph, dpi)
+    _render_page(painter, project, pw, ph, dpi, extras)
     painter.end()
 
 
 def _render_page(
-    painter: Any, project: Project, pw: int, ph: int, dpi: int
+    painter: Any, project: Project, pw: int, ph: int, dpi: int,
+    extras: dict | None = None,
 ) -> None:
     """Render all page content onto an already-open QPainter (PDF writer or printer)."""
     layout = project.pdf_layout
@@ -93,9 +94,12 @@ def _render_page(
         zoom = layout.capture_zoom
 
     _render_map_frame(painter, project, fx, fy, fw, fh, center_lat, center_lon, zoom)
-    _render_vector_overlays(painter, project, fx, fy, fw, fh, center_lat, center_lon, zoom, dpi)
+    # Same painter as the on-screen map and the map book: every *visible* layer
+    # (zones, markers, annotations, live layers, data layers) is exported.
+    _render_canvas_overlays(painter, project, fx, fy, fw, fh, center_lat, center_lon,
+                            zoom, 1.0, dpi, extras)
     _render_title_block(painter, project, pw, ph, margin, dpi)
-    if not layout.tb_enabled and layout.show_legend and project.zones:
+    if not layout.tb_enabled and layout.show_legend:
         _render_floating_legend(painter, project, pw, ph, margin, dpi)
     _render_info_box(painter, project, pw, ph, margin, dpi)
     _render_keynote_table(painter, project, pw, ph, margin, dpi)
@@ -108,6 +112,7 @@ def _render_map_frame(
     project: Project,
     fx: int, fy: int, fw: int, fh: int,
     center_lat: float, center_lon: float, zoom: int,
+    on_tile: Any = None,
 ) -> None:
     from PyQt6.QtCore import QRectF
     from PyQt6.QtGui import QColor, QPixmap
@@ -120,6 +125,8 @@ def _render_map_frame(
 
     tiles = visible_tiles(center_lat, center_lon, zoom, fw, fh)
     for tile_coord, px, py in tiles:
+        if on_tile:
+            on_tile()   # lets callers keep the UI alive / cancel (may raise)
         key = f"{url_template}_{tile_coord.z}_{tile_coord.x}_{tile_coord.y}"
         data = cache.get(key)
         if not data:
@@ -134,11 +141,36 @@ def _render_map_frame(
                     cache.put(key, data)
             except Exception:
                 continue
+        pm = QPixmap()
         if data:
-            pm = QPixmap()
             pm.loadFromData(data)
-            if not pm.isNull():
-                painter.drawPixmap(fx + px, fy + py, pm)
+        if pm.isNull():
+            pm = _parent_tile_pixmap(cache, url_template, tile_coord)   # blurry beats blank
+        if not pm.isNull():
+            painter.drawPixmap(fx + px, fy + py, pm)
+
+
+def _parent_tile_pixmap(cache: Any, url_template: str, tile: Any):
+    """A missing tile synthesised from a stored lower-zoom parent (up to 4 levels up)."""
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QPixmap
+    from bimap.config import TILE_SIZE
+    for diff in range(1, 5):
+        pz = tile.z - diff
+        if pz < 0:
+            break
+        data = cache.get(f"{url_template}_{pz}_{tile.x >> diff}_{tile.y >> diff}")
+        if not data:
+            continue
+        parent = QPixmap()
+        if not parent.loadFromData(data) or parent.isNull():
+            continue
+        scale = 2 ** diff
+        src = max(TILE_SIZE // scale, 1)
+        crop = parent.copy((tile.x & (scale - 1)) * src, (tile.y & (scale - 1)) * src, src, src)
+        return crop.scaled(TILE_SIZE, TILE_SIZE, Qt.AspectRatioMode.IgnoreAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation)
+    return QPixmap()
 
 
 # ── Vector overlays ───────────────────────────────────────────────────────────
@@ -160,7 +192,7 @@ def _render_vector_overlays(
     painter.save()
 
     for zone in project.zones:
-        if not zone.visible or not zone.coordinates:
+        if not project.is_shown(zone) or not zone.coordinates:
             continue
         s = zone.style
         fill = QColor(s.fill_color)
@@ -195,7 +227,7 @@ def _render_vector_overlays(
             clon = sum(lons) / len(lons)
             lx, ly = ll_to_pt(clat, clon)
             ls = zone.label.style
-            font = QFont("Helvetica", ls.font_size)
+            font = QFont("Arial", ls.font_size)
             font.setBold(ls.bold)
             font.setItalic(ls.italic)
             painter.setFont(font)
@@ -203,7 +235,7 @@ def _render_vector_overlays(
             painter.drawText(QPointF(lx, ly), zone.label.text)
 
     for kp in project.keypoints:
-        if not kp.visible:
+        if not project.is_shown(kp):
             continue
         kx, ky = ll_to_pt(kp.lat, kp.lon)
         r = kp.icon_size * 0.4 * dpi / 96
@@ -211,10 +243,18 @@ def _render_vector_overlays(
         painter.setPen(QPen(color))
         painter.setBrush(QBrush(color))
         from PyQt6.QtCore import QPointF, QRectF
-        painter.drawEllipse(QPointF(kx, ky), r, r)
+        from bimap.data.symbol_library import render_symbol
+        if not render_symbol(painter, kp.icon, kp.icon_color,
+                             QRectF(kx - r * 1.4, ky - r * 1.4, r * 2.8, r * 2.8)):
+            painter.drawEllipse(QPointF(kx, ky), r, r)
         if kp.keynote_number is not None:
+            # Same look as on the map: white-ringed disc so the number reads
+            # on any symbol.
+            painter.setPen(QPen(QColor("#FFFFFF"), max(0.5, r * 0.1)))
+            painter.setBrush(QBrush(color.darker(130)))
+            painter.drawEllipse(QPointF(kx, ky), r, r)
             painter.setPen(QPen(QColor("#FFFFFF")))
-            f = QFont("Helvetica", max(6, int(r * 1.2)))
+            f = QFont("Arial", max(6, int(r * 1.2)))
             f.setBold(True)
             painter.setFont(f)
             painter.drawText(
@@ -224,9 +264,69 @@ def _render_vector_overlays(
             )
         if kp.info_card.title:
             painter.setPen(QPen(QColor("#222222")))
-            painter.setFont(QFont("Helvetica", 8))
+            painter.setFont(QFont("Arial", 8))
             painter.drawText(QPointF(kx, ky + r + 10), kp.info_card.title)
 
+    painter.restore()
+
+
+def _render_canvas_overlays(
+    painter: Any,
+    project: Project,
+    fx: float, fy: float, fw: float, fh: float,
+    center_lat: float, center_lon: float, zoom: int,
+    k: float = 1.0,
+    dpi: int = 96,
+    extras: dict | None = None,
+) -> None:
+    """Paint the project exactly as the on-screen map does (same ``OverlayRenderer``).
+
+    The frame (``fx, fy, fw, fh``) is in page pixels.  ``zoom`` is the tile zoom the
+    background was drawn at and ``k`` the page-pixels-per-tile-pixel factor, so the
+    geometry lines up with the tiles.  Symbols, line widths and labels keep the size
+    they have on screen at ``dpi``/96 (as on a 96-dpi monitor), nothing is simplified:
+    zone styles and patterns, line zones, markers and symbols, annotations
+    (dimensions, callouts, text boxes), data layers and live layers all appear.
+
+    ``extras`` may carry ``data_layer_rows`` and ``live_positions`` (runtime data that
+    is not stored in the project file).
+    """
+    import math
+    from PyQt6.QtCore import QRectF
+    from bimap.ui.map_canvas.overlay_renderer import OverlayRenderer
+
+    extras = extras or {}
+    s = max(dpi, 1) / 96.0                       # screen pixel → page pixel
+    zoom_eff = zoom + math.log2(max(k, 1e-9) / s)    # virtual zoom whose pixels are page px / s
+    rows = extras.get("data_layer_rows") or {}
+    provider = extras.get("data_provider")
+    images: list = []
+    if provider is not None:
+        # download only what this frame covers: parcel rows for area-limited sources and
+        # ONE picture per WMS image layer (the efficient way to get Catastro / SIGPAC)
+        from bimap.engine.tile_math import pixel_to_lat_lon
+        w_s, h_s = int(fw / s), int(fh / s)
+        lat_a, lon_a = pixel_to_lat_lon(0, 0, center_lat, center_lon, zoom_eff, w_s, h_s)
+        lat_b, lon_b = pixel_to_lat_lon(w_s, h_s, center_lat, center_lon, zoom_eff, w_s, h_s)
+        frame = (min(lat_a, lat_b), min(lon_a, lon_b), max(lat_a, lat_b), max(lon_a, lon_b))
+        rows = provider.rows_for(frame)
+        images = provider.images_for(frame, fw, fh)
+    painter.save()
+    painter.setClipRect(QRectF(fx, fy, fw, fh))
+    painter.translate(fx, fy)
+    painter.scale(s, s)
+    for opacity, img in images:                        # image layers: above the map, below vectors
+        painter.setOpacity(opacity)
+        painter.drawImage(QRectF(0, 0, fw / s, fh / s), img)
+    painter.setOpacity(1.0)
+    OverlayRenderer().render(
+        painter, project, center_lat, center_lon, zoom_eff, fw / s, fh / s,
+        show_scale_bar=False, show_north_arrow=False,
+        live_layers=getattr(project, "live_layers", []),
+        live_positions=extras.get("live_positions") or {},
+        data_layers=getattr(project, "data_layers", []),
+        data_layer_rows=rows,
+    )
     painter.restore()
 
 
@@ -377,12 +477,10 @@ def _render_title_block(
     _mini_cell(painter, x_meta + meta_w4*3,  y_mid, meta_w4, row2_h, "Rev",     layout.tb_revision,   dpi)
     painter.restore()
 
-    # ── Right column: legend header + zone swatches ───────────────────────── #
+    # ── Right column: legend header + grouped entries (shared legend engine) ── #
     if layout.show_legend:
-        visible_zones = [
-            z for z in project.zones
-            if z.visible and z.name not in layout.legend_hidden_layers
-        ]
+        from bimap.engine.legend import draw_entries, legend_for_layout
+        entries = legend_for_layout(project)
         painter.save()
         # legend column header (dark band)
         painter.setPen(QPen(Qt.PenStyle.NoPen))
@@ -403,49 +501,9 @@ def _render_title_block(
             (layout.legend_title or "LEGEND").upper(),
         )
         painter.restore()
-
-        # Zone swatches — two columns inside the legend cell
-        swatch_s = max(6, int(7 / 72.0 * dpi))
-        row_gap  = max(1, int(1.5 / 72.0 * dpi))
-        entry_h  = swatch_s + row_gap
-        avail_h  = tb_h - hdr_h - p1 * 2
-        max_rows = max(1, avail_h // entry_h)
-        half = (len(visible_zones) + 1) // 2
-        col2_w = col_legend // 2
-
-        legend_font = QFont("Arial", 6)
-        painter.save()
-        painter.setFont(legend_font)
-        for idx, zone in enumerate(visible_zones):
-            # Two-column layout
-            col_idx = idx // max(1, half)
-            row_idx = idx % max(1, half) if len(visible_zones) > max_rows else idx
-            if len(visible_zones) > max_rows:
-                row_idx = idx % half
-            else:
-                row_idx = idx
-                col_idx = 0
-
-            ex = x_legend + p1 + col_idx * col2_w
-            ey = y0 + hdr_h + p1 + row_idx * entry_h
-            if ey + swatch_s > y0 + tb_h - 1:
-                break   # no more room
-
-            fill = QColor(zone.style.fill_color)
-            fill.setAlpha(zone.style.fill_alpha)
-            painter.setPen(QPen(QColor(zone.style.border_color), max(1, lw // 2)))
-            painter.setBrush(QBrush(fill))
-            painter.drawRect(QRectF(ex, ey, swatch_s, swatch_s))
-
-            label = layout.legend_custom_labels.get(zone.name, zone.name)
-            painter.setPen(QPen(QColor("#222222")))
-            painter.drawText(
-                QRectF(ex + swatch_s + max(2, p1 // 2), ey,
-                       col2_w - swatch_s - p1 * 2, swatch_s),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                label,
-            )
-        painter.restore()
+        body = QRectF(x_legend + p1, y0 + hdr_h + p1,
+                      col_legend - p1 * 2, tb_h - hdr_h - p1 * 2)
+        draw_entries(painter, entries, body, dpi, font_mm=2.0)
 
 
 def _label_cell(
@@ -542,7 +600,7 @@ def _render_info_box(
     painter.setBrush(QBrush(QColor(255, 255, 255, 220)))
     painter.drawRect(QRectF(x, y, box_w, box_h))
     painter.setPen(QPen(QColor("#333333")))
-    painter.setFont(QFont("Helvetica", 7))
+    painter.setFont(QFont("Arial", 7))
     for i, line in enumerate(lines):
         painter.drawText(
             QRectF(x + padding, y + padding + row_h * i, box_w - padding * 2, row_h),
@@ -571,14 +629,14 @@ def _render_keynote_table(
     y = ph - margin - tb_h - row_h * len(keynoted) - int(4 / 72.0 * dpi)
 
     painter.save()
-    font_bold = QFont("Helvetica", 8)
+    font_bold = QFont("Arial", 8)
     font_bold.setBold(True)
     painter.setFont(font_bold)
     painter.setPen(QPen(QColor("#333333")))
     half_page = (pw - 2 * margin) // 2
-    painter.drawText(QRectF(x, y - row_h, half_page, row_h), 0x81, t("Key Points"))
+    painter.drawText(QRectF(x, y - row_h, half_page, row_h), 0x81, t("Markers"))
 
-    painter.setFont(QFont("Helvetica", 7))
+    painter.setFont(QFont("Arial", 7))
     for kp in keynoted:
         label = f"  {kp.keynote_number}.  {kp.info_card.title}  —  {kp.info_card.subtitle}"
         painter.drawText(QRectF(x, y, half_page, row_h), 0x81, label[:80])
@@ -592,61 +650,14 @@ def _render_keynote_table(
 def _render_floating_legend(
     painter: Any, project: Project, pw: int, ph: int, margin: int, dpi: int
 ) -> None:
-    """Draw a compact floating legend box at top-right when tb_enabled is False."""
+    """Draw a compact framed legend at top-right when tb_enabled is False."""
+    from PyQt6.QtCore import QRectF
+    from bimap.engine.legend import draw_legend_box, legend_for_layout
     layout = project.pdf_layout
-    visible_zones = [
-        z for z in project.zones
-        if z.visible and z.name not in layout.legend_hidden_layers
-    ]
-    if not visible_zones:
-        return
-
-    from PyQt6.QtCore import QRectF, Qt
-    from PyQt6.QtGui import QBrush, QColor, QFont, QPen
-
-    p        = int(6   / 72.0 * dpi)
-    swatch_s = int(8   / 72.0 * dpi)
-    entry_h  = swatch_s + int(2 / 72.0 * dpi)
-    title_h  = int(11  / 72.0 * dpi)
-    box_w    = int(120 / 72.0 * dpi)
-    box_h    = title_h + p + entry_h * len(visible_zones) + p
-    x = pw - margin - box_w
-    y = margin
-
-    painter.save()
-    painter.setPen(QPen(QColor("#555555"), max(1, int(0.5 / 72.0 * dpi))))
-    painter.setBrush(QBrush(QColor(255, 255, 255, 230)))
-    painter.drawRect(QRectF(x, y, box_w, box_h))
-
-    hdr_font = QFont("Arial", 7)
-    hdr_font.setBold(True)
-    painter.setFont(hdr_font)
-    painter.setPen(QPen(QColor("#111111")))
-    painter.drawText(
-        QRectF(x + p, y + p // 2, box_w - p * 2, title_h),
-        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-        (layout.legend_title or "Legend").upper(),
-    )
-
-    lbl_font = QFont("Arial", 6)
-    painter.setFont(lbl_font)
-    lw = max(1, int(0.5 / 72.0 * dpi))
-    for i, zone in enumerate(visible_zones):
-        ey = y + title_h + p + i * entry_h
-        fill = QColor(zone.style.fill_color)
-        fill.setAlpha(zone.style.fill_alpha)
-        painter.setPen(QPen(QColor(zone.style.border_color), lw))
-        painter.setBrush(QBrush(fill))
-        painter.drawRect(QRectF(x + p, ey, swatch_s, swatch_s))
-        label = layout.legend_custom_labels.get(zone.name, zone.name)
-        painter.setPen(QPen(QColor("#222222")))
-        painter.drawText(
-            QRectF(x + p + swatch_s + max(2, p // 3), ey,
-                   box_w - p * 2 - swatch_s, swatch_s),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            label,
-        )
-    painter.restore()
+    entries = legend_for_layout(project)
+    frame = QRectF(margin, margin, pw - 2 * margin, ph - 2 * margin)
+    draw_legend_box(painter, entries, layout.legend_title or t("Legend"), dpi,
+                    frame, "tr", margin_mm=0.0)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

@@ -49,11 +49,12 @@ from __future__ import annotations
 
 import json
 import xml.etree.ElementTree as ET
+from bimap.data.safe_xml import safe_fromstring
 from typing import Any
 
 import requests
 
-from bimap.config import HTTP_HEADERS
+from bimap.config import HTTP_CONNECT_TIMEOUT, HTTP_HEADERS
 from bimap.data.base import DataSourceBase
 
 # Namespaces that appear in WMS responses
@@ -228,7 +229,7 @@ def _parse_feature_info_text(text: str, layer_name: str, lat: str, lon: str) -> 
         if "<" in line and ">" in line:
             # Simple-value GML
             try:
-                el = ET.fromstring(f"<root>{line}</root>")
+                el = safe_fromstring(f"<root>{line}</root>")
                 for child in el:
                     tag = _local(child.tag)
                     if child.text and child.text.strip():
@@ -314,13 +315,13 @@ class WmsSource(DataSourceBase):
         }
         try:
             resp = requests.get(
-                self._url, params=params, headers=HTTP_HEADERS, timeout=15
+                self._url, params=params, headers=HTTP_HEADERS, timeout=HTTP_CONNECT_TIMEOUT
             )
             resp.raise_for_status()
         except requests.RequestException as exc:
             raise ValueError(f"WMS connect failed: {exc}") from exc
         try:
-            root = ET.fromstring(resp.text)
+            root = safe_fromstring(resp.text)
         except ET.ParseError as exc:
             raise ValueError(f"WMS GetCapabilities parse error: {exc}") from exc
         # Detect WMS version from root attribute
@@ -524,3 +525,22 @@ class WmsSource(DataSourceBase):
                 "_coordinates": json.dumps([float(lon_c), float(lat_c)])
             }]
         return rows
+
+
+class ImageSource(DataSourceBase):
+    """Placeholder connector for WMS *image* layers.
+
+    The picture is requested per map frame (screen / PDF page), so there is
+    nothing to download or poll for here — in particular no GetCapabilities
+    round-trip, which can take 10 s on some servers.
+    """
+
+    def connect(self) -> None: ...
+
+    def fetch(self) -> list[dict[str, Any]]:
+        return []
+
+    def get_columns(self) -> list[str]:
+        return []
+
+    def disconnect(self) -> None: ...

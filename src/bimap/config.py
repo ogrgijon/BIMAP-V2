@@ -8,7 +8,7 @@ from pathlib import Path
 
 # ── Application ──────────────────────────────────────────────────────────────
 APP_NAME = "MerekaiBIMAP"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 APP_ORGANISATION = "MerekaiBIMAP"
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
@@ -37,17 +37,17 @@ TILE_PROVIDERS: dict[str, dict] = {
         "max_zoom": 19,
         "attribution": "© OpenStreetMap contributors",
     },
-    "cartodb_light": {
-        "label": "CartoDB Positron (Light)",
-        "url": "https://cartodb-basemaps-a.global.ssl.fastly.net/light_all/{z}/{x}/{y}.png",
-        "max_zoom": 19,
-        "attribution": "© OpenStreetMap contributors © CartoDB",
+    "esri_imagery": {
+        "label": "Esri World Imagery (Satellite)",
+        "url": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        "max_zoom": 18,
+        "attribution": "Tiles © Esri — Source: Esri, Maxar, Earthstar Geographics",
     },
-    "cartodb_dark": {
-        "label": "CartoDB Dark Matter",
-        "url": "https://cartodb-basemaps-a.global.ssl.fastly.net/dark_all/{z}/{x}/{y}.png",
-        "max_zoom": 19,
-        "attribution": "© OpenStreetMap contributors © CartoDB",
+    "esri_street": {
+        "label": "Esri World Street Map",
+        "url": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+        "max_zoom": 18,
+        "attribution": "Tiles © Esri — Source: Esri, HERE, Garmin, OpenStreetMap contributors",
     },
     "topo": {
         "label": "OpenTopoMap",
@@ -57,6 +57,11 @@ TILE_PROVIDERS: dict[str, dict] = {
     },
 }
 DEFAULT_TILE_PROVIDER: str = "osm_standard"
+
+# (connect, read) seconds for every external-data request: an unreachable host fails
+# fast instead of freezing a refresh for the whole read timeout.
+HTTP_CONNECT_TIMEOUT: tuple[float, float] = (5.0, 15.0)
+HTTP_FETCH_TIMEOUT: tuple[float, float] = (5.0, 30.0)
 
 # ── HTTP Headers (OSM usage policy requires a meaningful User-Agent) ─────────
 HTTP_HEADERS: dict[str, str] = {
@@ -132,6 +137,7 @@ class Settings:
     live_trail_default: int = 0
     live_follow_fastest: bool = False
     live_show_error_badge: bool = True
+    learning_mode: bool = False      # step-by-step guide in the sidebar
 
 
 def load_user_settings() -> Settings:
@@ -159,6 +165,7 @@ def load_user_settings() -> Settings:
         live_trail_default=int(s.value("live_trail_default", 0)),
         live_follow_fastest=s.value("live_follow_fastest", False, type=bool),
         live_show_error_badge=s.value("live_show_error_badge", True, type=bool),
+        learning_mode=s.value("learning_mode", False, type=bool),
     )
 
 
@@ -186,3 +193,4 @@ def save_user_settings(settings: Settings) -> None:
     s.setValue("live_trail_default", settings.live_trail_default)
     s.setValue("live_follow_fastest", settings.live_follow_fastest)
     s.setValue("live_show_error_badge", settings.live_show_error_badge)
+    s.setValue("learning_mode", settings.learning_mode)

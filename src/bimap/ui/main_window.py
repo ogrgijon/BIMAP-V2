@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import ast
 import collections
+import contextlib
 import copy
 import heapq
 import json
+import os
 import math
 import operator as _op
 from pathlib import Path
@@ -49,7 +51,11 @@ from bimap.data import DataRefreshManager, build_connector
 from bimap.engine.commands import (
     AddAnnotationCommand,
     AddDataSourceCommand,
+    EditDataSourceCommand,
     AddKeypointCommand,
+    PanelEditCommand,
+    SetViewStateCommand,
+    SetProjectListsCommand,
     AddZoneCommand,
     EditAnnotationCommand,
     EditKeypointCommand,
@@ -63,6 +69,8 @@ from bimap.engine.commands import (
     SetMetadataCommand,
 )
 from bimap.engine.live_feed_fetcher import LiveFeedFetcher
+from bimap.engine.missions import MISSIONS, XP_PER_MISSION
+from bimap.engine.missions import evaluate as evaluate_missions
 from bimap.engine.project_io import (
     ProjectIOError, export_backup, export_elements_csv, export_elements_geopackage,
     export_elements_excel, import_elements_csv, import_elements_excel, import_elements_geopackage, import_backup,
@@ -72,7 +80,7 @@ from bimap.models.data_source import DataSource, RefreshMode
 from bimap.models.annotation import Annotation, AnnotationType
 from bimap.models.keypoint import Keypoint
 from bimap.models.live_layer import LiveLayer
-from bimap.models.project import Project
+from bimap.models.project import DEFAULT_LAYER, Project
 from bimap.models.zone import LatLon, Zone, ZoneType
 from bimap.models.form_design import FieldType, FormDesign, FormField
 from bimap.ui.dialogs import DataSourceDialog, DelimitationDialog, GeocodeDialog, MapComposerDialog, MetadataViewDialog
@@ -80,8 +88,25 @@ from bimap.ui.dialogs.live_layer_dialog import LiveLayerDialog
 from bimap.ui.map_canvas import TileWidget, ToolMode
 from bimap.ui.map_canvas.interaction import _format_distance_m, _haversine_m
 from bimap.ui.panels import DataPanel, KeynotesPanel, LayersPanel, PropertiesPanel
+from bimap.ui.panels.game_hub import RAIL_WIDTH, GameHub
 from bimap.ui.panels.live_layers_panel import LiveLayersPanel
-from bimap.ui.toolbar import MapToolbar, SearchBar
+from bimap.ui.panels.palette_panel import PalettePanel
+from bimap.engine.presets import (
+    apply_form_defaults,
+    apply_preset_to_keypoint,
+    keypoint_from_preset,
+    merge_template_into,
+    snapshot_lists,
+)
+from bimap.ui.dialogs.preset_dialogs import MarkerPresetDialog
+from bimap.ui.dialogs.type_picker_dialog import TypePickerDialog
+from bimap.ui.toolbar import (
+    MapToolbar,
+    NetworkIndicator,
+    SearchBar,
+    StatusField,
+    status_separator,
+)
 from bimap.ui._utils import _set_nested_attr, ask_question
 
 _RECENT_FILES_KEY = "recentFiles"
@@ -183,6 +208,24 @@ _SAFE_UNARYOPS: dict = {ast.USub: _op.neg, ast.UAdd: _op.pos}
 _SAFE_CALLS: dict = {"str": str, "int": int, "float": float, "round": round, "abs": abs}
 
 
+_MAX_POW = 1000          # |exponent| limit: 9**9**9 would never finish
+_MAX_SEQ = 10_000        # longest string a transform may build
+
+
+def _guarded_binop(op: type, fn: Any, left: Any, right: Any) -> Any:
+    """Apply *fn* unless the operands would make it run for too long or use too much memory."""
+    numeric = (int, float)
+    if op is ast.Pow:
+        if not (isinstance(left, numeric) and isinstance(right, numeric)) or abs(right) > _MAX_POW \
+                or abs(left) > 1e9:
+            raise ValueError("Exponent or base is too large for a transform.")
+    elif op is ast.Mult:
+        for seq, count in ((left, right), (right, left)):
+            if isinstance(seq, (str, bytes)) and isinstance(count, int) and len(seq) * max(count, 0) > _MAX_SEQ:
+                raise ValueError("Result of the transform is too long.")
+    return fn(left, right)
+
+
 def _safe_eval_transform(expr: str, value: Any) -> Any:
     """Evaluate an arithmetic transform expression with ``value`` as the input.
 
@@ -190,6 +233,8 @@ def _safe_eval_transform(expr: str, value: Any) -> Any:
     operators (+, -, *, /, //, %, **), and a whitelist of built-in calls
     (str, int, float, round, abs).  Everything else raises ``ValueError``.
     """
+    if len(expr) > 500:
+        raise ValueError("Transform expression is too long.")
     tree = ast.parse(expr, mode="eval")
 
     def _eval(node: ast.AST) -> Any:
@@ -202,7 +247,7 @@ def _safe_eval_transform(expr: str, value: Any) -> Any:
                 fn = _SAFE_BINOPS.get(type(node.op))
                 if fn is None:
                     raise ValueError(f"Unsupported operator: {type(node.op).__name__}")
-                return fn(_eval(node.left), _eval(node.right))
+                return _guarded_binop(type(node.op), fn, _eval(node.left), _eval(node.right))
             case ast.UnaryOp():
                 fn = _SAFE_UNARYOPS.get(type(node.op))
                 if fn is None:
@@ -250,6 +295,7 @@ class MainWindow(QMainWindow):
         self._fetcher = LiveFeedFetcher(self)
         self._shutting_down = False
         self._selected: tuple[str, str] | None = None   # (element_type, id_str)
+        self._map_book_pending = False                  # waiting for a drawn zone → reopen wizard
         self._settings = QSettings(APP_NAME, APP_NAME)
         # Trail history: {layer_id: {marker_id: deque[{lat, lon}]}}
         self._live_trails: dict[str, dict[str, collections.deque]] = {}
@@ -292,71 +338,87 @@ class MainWindow(QMainWindow):
         self._toolbar = MapToolbar(self)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self._toolbar)
 
-        # Search bar (second row in top area)
-        self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
+        # Location search + tile provider (placed in the status bar below)
         self._search_bar = SearchBar(self)
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self._search_bar)
+        self._toolbar.add_right_widget(self._search_bar.element_search_widget)
 
         # Central map canvas
         self._canvas = TileWidget(self)
         self._canvas.set_project(self._project)
         self.setCentralWidget(self._canvas)
 
-        # Dock: Layers (left)
+        # Dock: Layers — the only panel on the left
         self._layers_panel = LayersPanel()
         layers_dock = QDockWidget(t("Layers"), self)
         layers_dock.setWidget(self._layers_panel)
-        layers_dock.setMinimumWidth(180)
+        layers_dock.setMinimumWidth(200)
+        layers_dock.setTitleBarWidget(QWidget(layers_dock))  # panel has its own header
+        layers_dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, layers_dock)
 
-        # Dock: Properties (right)
+        # Dock: everything else lives in the game hub on the right
         self._props_panel = PropertiesPanel()
-        self._props_dock = QDockWidget(t("Properties"), self)
-        self._props_dock.setWidget(self._props_panel)
-        self._props_dock.setMinimumWidth(220)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._props_dock)
-
-        # Dock: Keynotes (right, below properties)
+        self._props_panel.set_project(self._project)
         self._keynotes_panel = KeynotesPanel()
-        self._keynotes_dock = QDockWidget(t("Key Points"), self)
-        self._keynotes_dock.setWidget(self._keynotes_panel)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._keynotes_dock)
-
-        # Dock: Data Sources (right bottom)
+        self._palette_panel = PalettePanel(points_list=self._keynotes_panel)
         self._data_panel = DataPanel()
-        self._data_dock = QDockWidget(t("Data Sources"), self)
-        self._data_dock.setWidget(self._data_panel)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._data_dock)
-
-        # Tabify right-side docks
-        self.tabifyDockWidget(self._props_dock, self._keynotes_dock)
-        self.tabifyDockWidget(self._keynotes_dock, self._data_dock)
-
-        # Dock: Live Feeds (right, tabbed with data dock)
         self._live_panel = LiveLayersPanel()
-        live_dock = QDockWidget(t("Live Feeds"), self)
-        live_dock.setWidget(self._live_panel)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, live_dock)
-        self.tabifyDockWidget(self._data_dock, live_dock)
+        self._armed_preset = None
+        self._live_configs = {
+            l.id: l.model_dump() for l in self._project.live_layers}
 
-        # Raise Properties as the visible (active) tab on startup
-        self._props_dock.raise_()
+        self._hub = GameHub()
+        self._hub.add_section(
+            "points", self._palette_panel, help=self._keynotes_panel._show_help, icon="📍",
+            label=t("Markers"), title=t("Markers"), color="#EF4444",
+            hint=t("Drag a type onto the map to place a marker."))
+        self._hub.add_section(
+            "inspector", self._props_panel, icon="🔍", label=t("Inspect"),
+            title=t("Inspector"), color="#3B82F6",
+            hint=t("Tune whatever you have selected."))
+        self._hub.add_section(
+            "data", self._data_panel, help=self._data_panel._show_help, icon="📊", label=t("Data"),
+            title=t("Data Sources"), color="#10B981",
+            hint=t("Connect files, databases or services to your map."))
+        self._hub.add_section(
+            "live", self._live_panel, help=self._live_panel._show_help, icon="📡", label=t("Live"),
+            title=t("Live Feeds"), color="#A855F7",
+            hint=t("Follow positions that move in real time."))
+
+        self._hub.set_learning(self._prefs.learning_mode)
+
+        self._hub_dock = QDockWidget(self)
+        self._hub_dock.setTitleBarWidget(QWidget(self._hub_dock))  # no title bar
+        self._hub_dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
+        self._hub_dock.setWidget(self._hub)
+        self._hub_dock.setMinimumWidth(360)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._hub_dock)
+        self._hub_width = 360
+        self._hub.collapsed_changed.connect(self._on_hub_collapsed)
+        self._mission_state: tuple[Project, frozenset[str]] | None = None
 
         # Status bar
         self._status_bar = self.statusBar()
-        self._coord_label = QLabel("Lat: — Lon: —")
-        self._zoom_label = QLabel("Zoom: —")
-        self._source_label = QLabel("Sources: 0")
-        self._status_bar.addPermanentWidget(self._coord_label)
-        self._status_bar.addPermanentWidget(QLabel(" | "))
-        self._status_bar.addPermanentWidget(self._zoom_label)
-        self._status_bar.addPermanentWidget(QLabel(" | "))
-        self._status_bar.addPermanentWidget(self._source_label)
-        self._status_bar.addPermanentWidget(QLabel(" | "))
-        self._net_label = QLabel("🌐 Online")
-        self._status_bar.addPermanentWidget(self._net_label)
-        self._refresh_tiles_btn = QPushButton("↻ Refresh")
-        self._refresh_tiles_btn.setFixedHeight(18)
+        self._status_bar.setSizeGripEnabled(False)
+        self._coord_label = StatusField("Lat / Lon", "—")
+        # Fixed room for the widest coordinates, so the bar does not shift.
+        self._coord_label.setMinimumWidth(175)
+        self._zoom_label = StatusField(t("Zoom"), "—")
+        self._source_label = StatusField(t("Sources"), "0")
+        self._layer_label = StatusField(t("Active layer"), "Default")
+        self._net_label = NetworkIndicator()
+        self._status_bar.addPermanentWidget(self._search_bar)
+        for field in (
+            self._coord_label,
+            self._zoom_label,
+            self._layer_label,
+            self._source_label,
+            self._net_label,
+        ):
+            self._status_bar.addPermanentWidget(status_separator())
+            self._status_bar.addPermanentWidget(field)
+        self._refresh_tiles_btn = QPushButton("↻ " + t("Refresh"))
+        self._refresh_tiles_btn.setObjectName("statusButton")
         self._refresh_tiles_btn.setToolTip(t("Refresh map tiles"))
         self._refresh_tiles_btn.clicked.connect(self._canvas.refresh_tiles)
         self._refresh_tiles_btn.setVisible(False)
@@ -396,10 +458,10 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         file_menu.addSeparator()
         file_menu.addSeparator()
-        act_export_elements = QAction(t("Exportar"), self)
+        act_export_elements = QAction(t("Export elements…"), self)
         act_export_elements.triggered.connect(self._cmd_export_elements_unified)
         file_menu.addAction(act_export_elements)
-        act_import_elements = QAction(t("Importar"), self)
+        act_import_elements = QAction(t("Import elements…"), self)
         act_import_elements.triggered.connect(self._cmd_import_elements_unified)
         file_menu.addAction(act_import_elements)
 
@@ -408,6 +470,11 @@ class MainWindow(QMainWindow):
         act_export.setShortcut(QKeySequence("Ctrl+P"))
         act_export.triggered.connect(self._cmd_print_export)
         file_menu.addAction(act_export)
+
+        act_map_book = QAction(t("Generate Map Book…"), self)
+        act_map_book.setToolTip(t("Split the selected zone(s) into numbered sheets with a master index"))
+        act_map_book.triggered.connect(self._cmd_generate_map_book)
+        file_menu.addAction(act_map_book)
 
         file_menu.addSeparator()
         act_quit = QAction(t("Quit"), self)
@@ -454,14 +521,14 @@ class MainWindow(QMainWindow):
             ("Draw Polyline",         "Ctrl+Shift+Y", "Y", ToolMode.DRAW_POLYLINE),
             ("Draw Rectangle Zone", "Ctrl+Shift+R", "B", ToolMode.DRAW_RECTANGLE),
             ("Draw Circle Zone",     "Ctrl+Shift+C", "O", ToolMode.DRAW_CIRCLE),
-            ("Place Keypoint",       "Ctrl+Shift+K", "K", ToolMode.DRAW_KEYPOINT),
+            ("Place marker",       "Ctrl+Shift+K", "K", ToolMode.DRAW_KEYPOINT),
             ("Place Text Annotation","Ctrl+Shift+T", "T", ToolMode.DRAW_TEXT),
         ]
         for label, shortcut, quick_shortcut, mode in _create_tools:
             act = QAction(t(label), self)
             act.setToolTip(t(label))
             act.setShortcuts([QKeySequence(shortcut), QKeySequence(quick_shortcut)])
-            act.triggered.connect(lambda _checked=False, m=mode: self._canvas.set_tool(m))
+            act.triggered.connect(lambda _checked=False, m=mode: self._activate_tool(m))
             edit_menu.addAction(act)
         act_fuse = QAction(t("Fuse Selected Lines"), self)
         act_fuse.triggered.connect(self._cmd_fuse_selected_lines)
@@ -484,19 +551,30 @@ class MainWindow(QMainWindow):
         self._rebuild_bookmarks_menu()
 
         view_menu.addSeparator()
-        act_show_keynotes = QAction(t("Show Key Points"), self)
+        act_show_palette = QAction(t("Show Marker Types"), self)
+        act_show_palette.setShortcut(QKeySequence("Ctrl+Shift+I"))
+        act_show_palette.triggered.connect(
+            lambda: self._show_key_points(catalog=True)
+        )
+        view_menu.addAction(act_show_palette)
+
+        act_show_keynotes = QAction(t("Show Markers"), self)
         act_show_keynotes.setShortcut(QKeySequence("Ctrl+Shift+N"))
         act_show_keynotes.triggered.connect(
-            lambda: (self._keynotes_dock.show(), self._keynotes_dock.raise_())
+            lambda: self._show_key_points(catalog=False)
         )
         view_menu.addAction(act_show_keynotes)
 
         act_show_data = QAction(t("Show Data Sources"), self)
         act_show_data.setShortcut(QKeySequence("Ctrl+Shift+D"))
         act_show_data.triggered.connect(
-            lambda: (self._data_dock.show(), self._data_dock.raise_())
+            lambda: self._hub.show_section("data")
         )
         view_menu.addAction(act_show_data)
+
+        act_show_live = QAction(t("Show Live Feeds"), self)
+        act_show_live.triggered.connect(self._cmd_manage_live_feeds)
+        view_menu.addAction(act_show_live)
 
         # ── Map ─────────────────────────────────
         map_menu = mb.addMenu(t("Map"))
@@ -536,61 +614,41 @@ class MainWindow(QMainWindow):
         act_offline.triggered.connect(self._cmd_work_offline)
         map_menu.addAction(act_offline)
 
-        # ── Data ────────────────────────────────
-        data_menu = mb.addMenu(t("Data"))
-        act_add_src = QAction(t("Add Data Source…"), self)
-        act_add_src.triggered.connect(self._cmd_add_data_source)
-        data_menu.addAction(act_add_src)
-
-        act_refresh_all = QAction(t("Refresh All Sources"), self)
-        act_refresh_all.triggered.connect(self._cmd_refresh_all_sources)
-        data_menu.addAction(act_refresh_all)
-
-        data_menu.addSeparator()
-        act_ext_lib = QAction(t("Manage Extensions") + "…", self)
-        act_ext_lib.setToolTip(t("Open the HTML5/CSS/JS Extension Library manager"))
-        act_ext_lib.triggered.connect(self._cmd_extension_library)
-        data_menu.addAction(act_ext_lib)
-
-        act_form_designer = QAction(t("Form Designer…"), self)
-        act_form_designer.setToolTip(t("Design forms to fill in on zones and keypoints"))
-        act_form_designer.triggered.connect(self._cmd_form_designer)
-        data_menu.addAction(act_form_designer)
+        # ── Extensions ────────────────────────────────
+        extensions_menu = mb.addMenu(t("Viewers"))
+        act_manager = QAction(t("Viewer Manager") + "…", self)
+        act_manager.setToolTip(t("Cards and charts that show an element's data"))
+        act_manager.triggered.connect(lambda _checked=False: self._cmd_extensions("extensions"))
+        extensions_menu.addAction(act_manager)
+        act_forms = QAction(t("Forms") + "…", self)
+        act_forms.setToolTip(t("Design forms to fill in on zones and keypoints"))
+        act_forms.triggered.connect(lambda _checked=False: self._cmd_extensions("forms"))
+        extensions_menu.addAction(act_forms)
 
         # ── External Data ────────────────────────────────
         ext_menu = mb.addMenu(t("External Data"))
 
-        act_add_wfs = QAction(t("Add WFS Source…"), self)
-        act_add_wfs.setToolTip(t("Connect to an OGC WFS service and add a feature layer"))
-        act_add_wfs.triggered.connect(self._cmd_add_wfs_source)
-        ext_menu.addAction(act_add_wfs)
+        act_explore = QAction(t("Explore open data…"), self)
+        act_explore.setShortcut(QKeySequence("Ctrl+E"))
+        act_explore.setToolTip(t("Browse ready-made free geodata (Catastro, Eurostat, USGS…) and add it with one click"))
+        act_explore.triggered.connect(self._cmd_explore_open_data)
+        ext_menu.addAction(act_explore)
+
+        act_refresh_all = QAction(t("Refresh All Sources"), self)
+        act_refresh_all.triggered.connect(self._cmd_refresh_all_sources)
+        ext_menu.addAction(act_refresh_all)
 
         ext_menu.addSeparator()
-        act_ogc_browser = QAction(t("Browse OGC Catalog…"), self)
-        act_ogc_browser.setToolTip(t("Search an OGC CSW catalogue (e.g. IDEE Spain) and add WFS layers as data sources"))
-        act_ogc_browser.triggered.connect(self._cmd_ogc_browser)
-        ext_menu.addAction(act_ogc_browser)
+        act_sensors = QAction(t("Add sensors…"), self)
+        act_sensors.setToolTip(t("Connect markers to real sensors (SQL or REST) with live values and history"))
+        act_sensors.triggered.connect(self._cmd_add_sensors)
+        ext_menu.addAction(act_sensors)
 
         ext_menu.addSeparator()
-        act_import_pack = QAction(t("Import Source Pack…"), self)
-        act_import_pack.setToolTip(t("Open a .bsp source pack file and add its entries as data sources"))
-        act_import_pack.triggered.connect(self._cmd_import_source_pack)
-        ext_menu.addAction(act_import_pack)
-
-        act_export_pack = QAction(t("Export Source Pack…"), self)
-        act_export_pack.setToolTip(t("Bundle selected project data sources into a shareable .bsp pack file"))
-        act_export_pack.triggered.connect(self._cmd_export_source_pack)
-        ext_menu.addAction(act_export_pack)
-
-        ext_menu.addSeparator()
-        live_menu = ext_menu.addMenu(t("Live Feeds") + " ▸")
-        act_add_live = QAction(t("add_live_feed") + "…", self)
-        act_add_live.triggered.connect(self._cmd_add_live_feed)
-        live_menu.addAction(act_add_live)
-
-        act_manage_live = QAction(t("manage_live_feeds") + "…", self)
-        act_manage_live.triggered.connect(self._cmd_manage_live_feeds)
-        live_menu.addAction(act_manage_live)
+        act_advanced = QAction(t("Advanced…"), self)
+        act_advanced.setToolTip(t("Your own sources, live feeds, OGC catalogues and source packs"))
+        act_advanced.triggered.connect(self._cmd_advanced_sources)
+        ext_menu.addAction(act_advanced)
 
         # ── Measurement ─────────────────────────────────────────────────────────
         meas_menu = mb.addMenu(t("Measurement"))
@@ -616,6 +674,21 @@ class MainWindow(QMainWindow):
 
         # ── Help ────────────────────────────────
         help_menu = mb.addMenu(t("Help"))
+
+        act_manual = QAction(t("📖 User manual"), self)
+        act_manual.setShortcut(QKeySequence("F1"))
+        act_manual.setToolTip(t("Illustrated guide to every part of the application"))
+        act_manual.triggered.connect(self._cmd_show_manual)
+        help_menu.addAction(act_manual)
+
+        self._act_learning = QAction(t("🎓 Learning mode"), self)
+        self._act_learning.setCheckable(True)
+        self._act_learning.setChecked(self._prefs.learning_mode)
+        self._act_learning.setToolTip(t("Step-by-step guide with progress and XP"))
+        self._act_learning.toggled.connect(self._set_learning_mode)
+        help_menu.addAction(self._act_learning)
+        view_menu.addAction(self._act_learning)
+        help_menu.addSeparator()
 
         # Language sub-menu
         lang_menu = help_menu.addMenu(t("Language"))
@@ -658,8 +731,8 @@ class MainWindow(QMainWindow):
         self._toolbar.rotate_degree_changed.connect(self._on_rotate_degree_from_toolbar)
         # Search bar
         self._search_bar.tile_provider_changed.connect(self._on_provider_changed)
-        self._search_bar.zoom_in_requested.connect(self._cmd_zoom_in)
-        self._search_bar.zoom_out_requested.connect(self._cmd_zoom_out)
+        self._toolbar.zoom_in_requested.connect(self._cmd_zoom_in)
+        self._toolbar.zoom_out_requested.connect(self._cmd_zoom_out)
         self._search_bar.search_requested.connect(self._on_search_requested)
         self._search_bar.element_search_text_changed.connect(
             self._on_element_search_text_changed
@@ -670,9 +743,7 @@ class MainWindow(QMainWindow):
 
         # Map canvas
         self._canvas.viewport_changed.connect(self._on_viewport_changed)
-        self._canvas.tool_changed.connect(
-            lambda mode: self._toolbar.set_tool(ToolMode(mode))
-        )
+        self._canvas.tool_changed.connect(self._on_canvas_tool_changed)
         self._canvas.draw_finished.connect(self._on_draw_finished)
         self._canvas.element_selected.connect(self._on_element_selected)
         self._canvas.coordinates_changed.connect(self._on_coords_changed)
@@ -682,10 +753,24 @@ class MainWindow(QMainWindow):
         self._canvas.element_move_dropped.connect(self._on_element_move_dropped)
         self._canvas.add_annotation_requested.connect(self._on_add_annotation_at)
         self._canvas.open_extension_requested.connect(self._on_open_extension)
+        self._canvas.open_form_requested.connect(
+            lambda etype, eid: self._on_context_action("edit_info", etype, eid))
         self._canvas.element_rotated.connect(self._on_element_rotated)
         self._canvas.zone_vertices_changed.connect(self._on_zone_vertices_changed)
+        self._canvas.label_dragged.connect(
+            lambda x, y: self._props_panel.show_label_offset(x, y))
+        self._canvas.label_moved.connect(self._on_label_moved)
         self._canvas.network_status_changed.connect(self._on_network_status_changed)
         self._canvas.data_feature_selected.connect(self._on_data_feature_selected)
+        self._canvas.identify_requested.connect(self._on_identify)
+        self._canvas.identify_feature_requested.connect(self._on_identify_feature)
+        self._canvas.image_overlay.error.connect(self._on_image_layer_error)
+        self._canvas.preset_dropped.connect(self._on_preset_dropped)
+
+        # Palette panel
+        self._palette_panel.change_requested.connect(self._on_palette_change)
+        self._palette_panel.marker_activated.connect(self._on_marker_activated)
+        self._palette_panel.style_activated.connect(self._on_style_activated)
 
         # Layers panel
         self._layers_panel.element_selected.connect(self._on_element_selected)
@@ -705,7 +790,9 @@ class MainWindow(QMainWindow):
         self._layers_panel.layer_add_requested.connect(self._on_layer_add_requested)
         self._layers_panel.layer_remove_requested.connect(self._on_layer_remove_requested)
         self._layers_panel.element_action_requested.connect(self._on_layer_element_action)
-        self._layers_panel.element_layer_changed.connect(self._on_element_layer_changed)
+        self._layers_panel.elements_layer_changed.connect(self._on_elements_layer_changed)
+        self._layers_panel.active_layer_requested.connect(self._on_active_layer_requested)
+        self._layers_panel.layer_rename_requested.connect(self._on_layer_rename_requested)
 
         # Properties panel
         self._props_panel.element_changed.connect(self._on_property_changed)
@@ -713,21 +800,32 @@ class MainWindow(QMainWindow):
         self._props_panel.metadata_changed.connect(self._on_metadata_changed)
         self._props_panel.metadata_hidden_changed.connect(self._on_metadata_hidden_changed)
         self._props_panel.metadata_binding_changed.connect(self._on_metadata_binding_changed)
-        self._props_panel.open_form_designer_requested.connect(self._cmd_form_designer)
+        self._props_panel.open_form_designer_requested.connect(lambda: self._cmd_extensions("forms"))
 
         # Keynotes panel
         self._keynotes_panel.assign_keynote_requested.connect(self._assign_keynote)
         self._keynotes_panel.clear_keynote_requested.connect(self._clear_keynote)
-        self._keynotes_panel.keynote_selected.connect(
-            lambda eid: self._on_element_selected("keypoint", eid)
+        self._keynotes_panel.keynote_selected.connect(self._on_keynote_selected)
+        self._keynotes_panel.edit_requested.connect(
+            lambda eid: self._on_context_action("edit", "keypoint", eid)
         )
+        self._keynotes_panel.place_requested.connect(
+            lambda: self._activate_tool(ToolMode.DRAW_KEYPOINT)
+        )
+        self._keynotes_panel.delete_requested.connect(
+            lambda eid: self._on_context_action("remove", "keypoint", eid)
+        )
+        self._keynotes_panel.renumber_requested.connect(self._renumber_keynotes)
 
         # Data panel
-        self._data_panel.add_requested.connect(self._cmd_add_data_source)
+        self._data_panel.add_requested.connect(self._cmd_explore_open_data)
+        self._data_panel.add_own_requested.connect(self._cmd_add_data_source)
         self._data_panel.edit_requested.connect(self._cmd_edit_data_source)
         self._data_panel.remove_requested.connect(self._cmd_remove_data_source)
         self._data_panel.refresh_requested.connect(self._refresh_manager.refresh_now)
         self._data_panel.fit_requested.connect(self._on_fit_data_source)
+        self._data_panel.inspect_requested.connect(self._cmd_inspect_data_source)
+        self._data_panel.refresh_all_requested.connect(self._cmd_refresh_all_sources)
 
         # Live feed fetcher
         self._fetcher.positions_updated.connect(self._on_live_positions_updated)
@@ -739,6 +837,18 @@ class MainWindow(QMainWindow):
         self._live_panel.layer_toggle_requested.connect(self._cmd_toggle_live_feed)
         self._live_panel.layer_remove_requested.connect(self._cmd_remove_live_feed)
 
+        self._layers_panel.data_layer_action_requested.connect(self._on_data_layer_action)
+        self._props_panel.action_requested.connect(self._on_layer_element_action)
+        self._props_panel.add_source_handler = self._add_data_source_from_model
+
+        # Game hub
+        self._hub.mission_requested.connect(self._on_mission_requested)
+        self._hub.learning_closed.connect(lambda: self._act_learning.setChecked(False))
+        self._props_panel.tool_requested.connect(
+            lambda mode: self._activate_tool(ToolMode(mode))
+        )
+        self._undo_stack.indexChanged.connect(self._update_hub)
+
         # Refresh manager
         self._refresh_manager.data_refreshed.connect(self._on_data_refreshed)
         self._refresh_manager.refresh_error.connect(self._on_refresh_error)
@@ -749,20 +859,96 @@ class MainWindow(QMainWindow):
 
     def _refresh_all(self) -> None:
         selected = list(getattr(self._canvas._interaction, "multi_selected", []))
-        self._layers_panel.refresh(self._project)
+        self._refresh_layer_tree()
         if len(selected) > 1:
             self._layers_panel.select_elements(selected)
             self._canvas.set_multi_selected(selected)
         self._keynotes_panel.refresh(self._project)
         self._data_panel.refresh(self._project)
+        self._palette_panel.refresh(self._project)
         self._live_panel.load_layers(self._project.live_layers)
+        self._update_hub()
         self._on_element_search_text_changed(self._search_bar.element_search_text())
         self._canvas.update()
-        self._zoom_label.setText(f"Zoom: {self._project.map_state.zoom}")
-        self._source_label.setText(f"Sources: {len(self._project.data_sources)}")
+        self._canvas.refresh_images()
+        self._zoom_label.set_value(str(self._project.map_state.zoom))
+        self._source_label.set_value(str(len(self._project.data_sources)))
         # Defer properties panel rebuild to avoid segfault when called from
         # inside a signal handler (e.g. QDoubleSpinBox editingFinished).
         QTimer.singleShot(0, self._props_panel.refresh_current)
+
+    def _update_hub(self, _index: int = 0) -> None:
+        """Sync the hub badges and mission progress with the project."""
+        project = self._project
+        self._hub.set_badge("points", len(project.keypoints))
+        self._hub.set_badge("data", len(project.data_sources))
+        self._hub.set_badge("live", len(project.live_layers))
+        progress = evaluate_missions(project)
+        self._hub.set_progress(progress)
+        previous = self._mission_state
+        self._mission_state = (project, progress.done)
+        # Celebrate only what was just achieved, not what a loaded file had.
+        if previous is None or previous[0] is not project or not self._hub.learning():
+            return
+        for mission in MISSIONS:
+            if mission.key in progress.done - previous[1]:
+                self.statusBar().showMessage(
+                    t("🏆 Step completed: {title} (+{xp} XP)").format(
+                        title=t(mission.title), xp=XP_PER_MISSION),
+                    5000,
+                )
+
+    def _set_learning_mode(self, enabled: bool) -> None:
+        self._prefs.learning_mode = enabled
+        save_user_settings(self._prefs)
+        self._hub.set_learning(enabled)
+        if enabled:
+            self._hub.set_collapsed(False)
+
+    def _on_hub_collapsed(self, collapsed: bool) -> None:
+        """Give the map the room of a folded sidebar, and take it back later."""
+        dock = self._hub_dock
+        if collapsed:
+            self._hub_width = max(dock.width(), 360)
+            dock.setMinimumWidth(RAIL_WIDTH)
+            dock.setMaximumWidth(RAIL_WIDTH)
+        else:
+            dock.setMaximumWidth(16777215)  # QWIDGETSIZE_MAX
+            dock.setMinimumWidth(360)
+            self.resizeDocks([dock], [self._hub_width], Qt.Orientation.Horizontal)
+
+    def _show_key_points(self, *, catalog: bool) -> None:
+        """Open the markers section on its types or on the placed points."""
+        self._hub.show_section("points")
+        if catalog:
+            self._palette_panel.show_catalog()
+        else:
+            self._palette_panel.show_placed()
+
+    def _on_mission_requested(self, key: str) -> None:
+        """Take the user straight to whatever completes mission *key*."""
+        tools = {
+            "zone": ToolMode.DRAW_POLYGON,
+            "keypoint": ToolMode.DRAW_KEYPOINT,
+            "annotation": ToolMode.DRAW_TEXT,
+        }
+        if key in tools:
+            self._activate_tool(tools[key])
+        elif key == "keynote":
+            self._show_key_points(catalog=False)
+            self.statusBar().showMessage(t("Select a point and press Assign #."), 5000)
+        elif key == "layers":
+            self._on_layer_add_requested()
+        elif key == "data":
+            self._hub.show_section("data")
+            self._cmd_explore_open_data()
+        elif key == "form":
+            self._cmd_extensions("forms")
+        elif key == "viewer":
+            self._cmd_extensions("extensions")
+        elif key == "layout":
+            self._cmd_print_export()
+        self._update_hub()
 
     def _on_element_search_text_changed(self, query: str) -> None:
         query = query.strip().casefold()
@@ -815,7 +1001,7 @@ class MainWindow(QMainWindow):
                     heapq.heapreplace(ranked_suggestions, suggestion)
 
         for zone in self._project.zones:
-            if not zone.visible:
+            if not self._project.is_shown(zone):
                 continue
             attrs = zone.model_dump(
                 mode="json",
@@ -828,7 +1014,7 @@ class MainWindow(QMainWindow):
             add_suggestions("zone", str(zone.id), zone.name, attrs, coords)
 
         for point in self._project.keypoints:
-            if not point.visible:
+            if not self._project.is_shown(point):
                 continue
             attrs = point.model_dump(
                 mode="json",
@@ -844,7 +1030,7 @@ class MainWindow(QMainWindow):
             )
 
         for annotation in self._project.annotations:
-            if not annotation.visible:
+            if not self._project.is_shown(annotation):
                 continue
             attrs = annotation.model_dump(
                 mode="json",
@@ -999,9 +1185,11 @@ class MainWindow(QMainWindow):
         self._on_element_selected(element_type, element_id)
 
     def _set_project(self, project: Project) -> None:
+        self._close_ext_viewers()
         self._fetcher.stop_all()
         self._canvas._live_positions.clear()
         self._project = project
+        self._live_configs = {l.id: l.model_dump() for l in project.live_layers}
         self._undo_stack.clear()
         # Ensure RECTANGLE zones have their width_m / height_m derived
         # (older projects may have been saved before dimension tracking was added).
@@ -1020,9 +1208,18 @@ class MainWindow(QMainWindow):
     def _cmd_new(self) -> None:
         if not self._confirm_discard():
             return
-        project = Project()
-        project.form_designs.append(_make_general_info_form())
+        from bimap.engine.project_templates import build_project
+        from bimap.ui.dialogs.new_project_wizard import NewProjectWizard
+
+        ms = self._project.map_state
+        wizard = NewProjectWizard((ms.center_lat, ms.center_lon, ms.zoom), self)
+        if wizard.exec() != QDialog.DialogCode.Accepted:
+            return
+        project = build_project(wizard.template_id, wizard.options())
+        project.form_designs.insert(0, _make_general_info_form())
         self._set_project(project)
+        if project.symbol_palette:
+            self._show_key_points(catalog=True)
 
     # ── Shared helper callbacks ──────────────────────────────────────────────
 
@@ -1030,8 +1227,12 @@ class MainWindow(QMainWindow):
         """Refresh canvas, layers panel, and properties panel — used as the
         notify callback in all undo commands so undo/redo keeps every view live."""
         self._canvas.update()
-        self._layers_panel.refresh(self._project)
+        self._refresh_layer_tree()
+        self._keynotes_panel.refresh(self._project)
         self._on_element_search_text_changed(self._search_bar.element_search_text())
+        if self.__dict__.get("_ext_viewers"):
+            # Debounced: a spin box or form can fire many commands in a row.
+            QTimer.singleShot(250, self._refresh_ext_viewers)
         # Defer the panel rebuild to the next event-loop tick.  If this is
         # called from inside a widget signal handler (e.g. QDoubleSpinBox
         # editingFinished), the C++ widget would otherwise be destroyed while
@@ -1048,12 +1249,35 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, t("Open Failed"), str(exc))
 
     def _open_ext_viewer(self, etype: str, eid: str) -> None:
-        """Open the Extension viewer dialog for the given element."""
+        """Open (or bring forward) the Extension viewer for the given element."""
         element = self._find_element(etype, eid)
-        if element:
-            from bimap.ui.dialogs.extension_viewer_dialog import ExtensionViewerDialog
-            dlg = ExtensionViewerDialog(element, etype, self)
+        if not element:
+            return
+        viewers = self.__dict__.setdefault("_ext_viewers", {})
+        key = (etype, eid)
+        dlg = viewers.get(key)
+        if dlg is not None:
+            dlg.refresh()
             dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            return
+        from bimap.ui.dialogs.extension_viewer_dialog import ExtensionViewerDialog
+        dlg = ExtensionViewerDialog(
+            element, etype, self, resolver=lambda: self._find_element(etype, eid))
+        dlg.destroyed.connect(lambda *_: viewers.pop(key, None))
+        viewers[key] = dlg
+        dlg.show()
+
+    def _refresh_ext_viewers(self) -> None:
+        """Keep open viewers in step with the project (edits, undo/redo)."""
+        for key, dlg in list(self.__dict__.get("_ext_viewers", {}).items()):
+            if not dlg.refresh():
+                dlg.close()
+
+    def _close_ext_viewers(self) -> None:
+        for dlg in list(self.__dict__.get("_ext_viewers", {}).values()):
+            dlg.close()
 
     def _cmd_open(self) -> None:
         if not self._confirm_discard():
@@ -1097,6 +1321,178 @@ class MainWindow(QMainWindow):
         if self._project.file_path and not self._undo_stack.isClean():
             self._save_to(Path(self._project.file_path))
 
+    def _cmd_generate_map_book(self) -> None:
+        """Guided wizard: choose area → paper & scale → generate the map book PDF."""
+        from bimap.config import TILE_PROVIDERS
+        from bimap.engine.map_book import (
+            MapBookCancelled, TileProgress, count_cached_tiles, render_map_book,
+            tile_progress_text,
+        )
+        from bimap.ui.dialogs.map_book_wizard import MapBookWizard
+
+        self._map_book_pending = False
+        self.statusBar().clearMessage()
+
+        multi = getattr(self._canvas._interaction, "multi_selected", [])
+        ids = {eid for et, eid in multi if et == "zone"}
+        if not ids and self._selected and self._selected[0] == "zone":
+            ids = {self._selected[1]}
+        ms = self._project.map_state
+        deli = (ms.delimitation_name or t("Delimitation"), ms.delimitation_polygon) \
+            if ms.delimitation_polygon else None
+        provider = TILE_PROVIDERS.get(ms.tile_provider, TILE_PROVIDERS["osm_standard"])
+
+        wiz = MapBookWizard(
+            list(self._project.zones), ids, deli, self._project.name,
+            max_zoom=int(provider.get("max_zoom", 19)), parent=self,
+            project=self._project)
+        if wiz.exec() != QDialog.DialogCode.Accepted:
+            if wiz.draw_request:
+                self._start_map_book_drawing(wiz.draw_request)
+            return
+        plan = wiz.plan()
+        if plan is None:
+            return
+        # Share the legend choices with the PDF composer (single source of truth).
+        ls, lay = plan.settings, self._project.pdf_layout
+        if (lay.legend_hidden_layers, lay.legend_custom_labels) != (
+                ls.legend_hidden, ls.legend_labels):
+            lay.legend_hidden_layers = list(ls.legend_hidden)
+            lay.legend_custom_labels = dict(ls.legend_labels)
+            self._project.mark_modified()
+        place = wiz.place_to_apply
+        if place is not None:
+            poly = place.polygon if place.polygon else place.bbox_polygon()
+            ms.delimitation_name = place.name
+            ms.delimitation_polygon = poly
+            self._project.mark_modified()
+            self._canvas.update()
+
+        out = plan.settings.output_path
+        refresh_tiles = False
+        try:
+            stored, needed = count_cached_tiles(self._project, plan)
+        except Exception:
+            stored, needed = 0, 0
+        if stored:
+            ask = QMessageBox(self)
+            ask.setWindowTitle(t("Generate Map Book"))
+            ask.setIcon(QMessageBox.Icon.Question)
+            ask.setText(
+                f"{stored:,} {t('of')} {needed:,} {t('map tiles of this area are already stored from a previous export.')}\n\n"
+                f"{t('Use the stored tiles (fast) or download them all again (up to date, slower)?')}")
+            b_use = ask.addButton(t("Use stored tiles"), QMessageBox.ButtonRole.AcceptRole)
+            b_new = ask.addButton(t("Download again"), QMessageBox.ButtonRole.ActionRole)
+            ask.addButton(t("Cancel"), QMessageBox.ButtonRole.RejectRole)
+            ask.setDefaultButton(b_use)
+            ask.exec()
+            if ask.clickedButton() is b_new:
+                refresh_tiles = True
+            elif ask.clickedButton() is not b_use:
+                return
+        progress = QProgressDialog(t("Downloading map tiles…"), t("Cancel"), 0, 0, self)
+        progress.setWindowTitle(t("Generate Map Book"))
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setMinimumWidth(480)
+        phase = {"pages": False}
+
+        def _tiles(st: TileProgress) -> bool:
+            if progress.maximum() != max(st.total, 1):
+                progress.setRange(0, max(st.total, 1))
+            progress.setValue(min(st.done, max(st.total, 1) - 1) if st.total else 0)
+            extra = f"\n{t('Already stored')}: {st.cached:,}"
+            if st.failed:
+                extra += f" · {t('Failed')}: {st.failed:,}"
+            progress.setLabelText(f"{t('Downloading map tiles…')}\n{tile_progress_text(st)}{extra}")
+            QApplication.processEvents()
+            return not progress.wasCanceled()
+
+        def _tick(done: int, total: int, label: str) -> bool:
+            if not phase["pages"]:                      # tiles are ready: switch to drawing pages
+                phase["pages"] = True
+                progress.setRange(0, plan.page_count)
+            progress.setValue(done)
+            progress.setLabelText(f"{t('Generating map book…')} {label} ({done}/{total})")
+            QApplication.processEvents()
+            return not progress.wasCanceled()
+
+        try:
+            provider = self._export_data_provider()
+            extras = {"data_layer_rows": getattr(self._canvas, "_data_layer_rows", {}),
+                      "live_positions": getattr(self._canvas, "_live_positions", {}),
+                      "data_provider": provider}
+            def _failures(st: TileProgress) -> str:
+                progress.hide()
+                bad = QMessageBox(self)
+                bad.setWindowTitle(t("Generate Map Book"))
+                bad.setIcon(QMessageBox.Icon.Warning)
+                bad.setText(
+                    f"{st.failed:,} {t('of')} {st.total:,} "
+                    f"{t('map tiles could not be downloaded.')}\n\n"
+                    f"{t('The map server refused or did not answer (free servers such as OpenStreetMap limit bulk downloads). Those areas would be blank or low detail.')}\n\n"
+                    f"{t('Retry, or switch the map provider in the map settings and generate again.')}")
+                b_retry = bad.addButton(t("Retry"), QMessageBox.ButtonRole.AcceptRole)
+                b_go = bad.addButton(t("Continue anyway"), QMessageBox.ButtonRole.ActionRole)
+                bad.addButton(t("Cancel"), QMessageBox.ButtonRole.RejectRole)
+                bad.setDefaultButton(b_retry)
+                bad.exec()
+                progress.show()
+                clicked = bad.clickedButton()
+                return "retry" if clicked is b_retry else "continue" if clicked is b_go else "cancel"
+
+            out = render_map_book(self._project, plan, out, _tick, _tiles, refresh_tiles, extras,
+                                  _failures)
+            progress.close()
+            self._report_export_data_warnings(provider)
+        except MapBookCancelled:
+            progress.close()
+            self.statusBar().showMessage(t("Map book cancelled."), 4000)
+            return
+        except Exception as exc:
+            progress.close()
+            QMessageBox.critical(self, t("Export Failed"), str(exc))
+            return
+
+        self.statusBar().showMessage(
+            f"{t('Map book saved')} → {out} ({plan.page_count} {t('pages')})", 8000)
+        box = QMessageBox(self)
+        box.setWindowTitle(t("Generate Map Book"))
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"{t('Map book saved')}: {plan.page_count} {t('pages')}\n{out}")
+        b_open = box.addButton(t("Open PDF"), QMessageBox.ButtonRole.AcceptRole)
+        b_dir = box.addButton(t("Show in folder"), QMessageBox.ButtonRole.ActionRole)
+        box.addButton(t("Close"), QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        from bimap.engine.fileops import open_file, reveal_in_folder
+        if box.clickedButton() is b_open and not open_file(out):
+            QMessageBox.warning(self, t("Open PDF"), f"{t('Could not open the file:')}\n{out}")
+        elif box.clickedButton() is b_dir and not reveal_in_folder(out):
+            QMessageBox.warning(self, t("Show in folder"), f"{t('Could not open the folder of:')}\n{out}")
+
+    def _start_map_book_drawing(self, kind: str) -> None:
+        """User asked the wizard to draw an area first; reopen it when the zone is done."""
+        mode = ToolMode.DRAW_RECTANGLE if kind == "rectangle" else ToolMode.DRAW_POLYGON
+        self._map_book_pending = True
+        self._toolbar.set_tool(mode)
+        self._canvas.set_tool(mode)
+        hint = (t("Drag on the map to draw the area.") if kind == "rectangle"
+                else t("Click to add points, double-click to finish the area."))
+        self.statusBar().showMessage(f"🗺 {hint} {t('The Map Book wizard reopens afterwards.')}")
+
+    def _on_canvas_tool_changed(self, mode: str) -> None:
+        self._toolbar.set_tool(ToolMode(mode))
+        if mode != ToolMode.MOVE_LABEL.value:
+            self.statusBar().clearMessage()
+        if self._armed_preset is not None and mode != ToolMode.DRAW_KEYPOINT.value:
+            self._armed_preset = None
+            self._canvas.sticky_keypoint_tool = False
+            self.statusBar().clearMessage()
+        if getattr(self, "_map_book_pending", False) and mode not in (
+                ToolMode.DRAW_POLYGON.value, ToolMode.DRAW_RECTANGLE.value):
+            self._map_book_pending = False
+            self.statusBar().clearMessage()
+
     def _cmd_print_export(self) -> None:
         """Open Map Composer — user can then choose Export PDF or Print."""
         layer_names = [z.name for z in self._project.zones]
@@ -1108,14 +1504,18 @@ class MainWindow(QMainWindow):
             canvas_widget=self._canvas,
             project_layers=self._project.zones,
             project_name=getattr(self._project, "name", ""),
+            project=self._project,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         if dlg.accepted_as == "export":
             from bimap.engine.pdf_renderer import render_pdf
             try:
-                render_pdf(self._project, dlg.output_path)
+                provider = self._export_data_provider()
+                with self._busy_cursor():
+                    render_pdf(self._project, dlg.output_path, self._export_extras(provider))
                 self.statusBar().showMessage(f"PDF exported → {dlg.output_path}", 6000)
+                self._report_export_data_warnings(provider)
             except Exception as exc:
                 QMessageBox.critical(self, t("Export Failed"), str(exc))
         else:
@@ -1127,11 +1527,44 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 QMessageBox.critical(self, t("Print Error"), str(exc))
 
+    # ── Export data (area-limited sources are downloaded for the exported area) ──
+
+    def _export_data_provider(self) -> "ExportDataProvider":
+        from bimap.engine.export_data import ExportDataProvider
+        return ExportDataProvider(
+            list(self._project.data_sources),
+            getattr(self._canvas, "_data_layer_rows", {}),
+            pump=QApplication.processEvents,
+            data_layers=list(self._project.data_layers),
+        )
+
+    def _export_extras(self, provider: "ExportDataProvider") -> dict:
+        return {"data_layer_rows": getattr(self._canvas, "_data_layer_rows", {}),
+                "live_positions": getattr(self._canvas, "_live_positions", {}),
+                "data_provider": provider}
+
+    @contextlib.contextmanager
+    def _busy_cursor(self):
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            yield
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _report_export_data_warnings(self, provider: "ExportDataProvider") -> None:
+        if provider.warnings:
+            QMessageBox.warning(
+                self, t("Data layers"),
+                t("Some data could not be included in the export:") + "\n\n• "
+                + "\n• ".join(provider.warnings))
+
     def _print_map(self, printer: "QPrinter") -> None:
         from bimap.engine.pdf_renderer import _render_page
         pr = printer.pageRect(QPrinter.Unit.DevicePixel).toRect()
         painter = QPainter(printer)
-        _render_page(painter, self._project, pr.width(), pr.height(), printer.resolution())
+        provider = self._export_data_provider()
+        _render_page(painter, self._project, pr.width(), pr.height(), printer.resolution(),
+                     self._export_extras(provider))
         painter.end()
 
     def _cmd_import_geojson(self, target_layer: str | None = None) -> None:
@@ -1735,16 +2168,40 @@ class MainWindow(QMainWindow):
 
     # ── Live Feed commands ─────────────────────────────────────────────────────
 
+    def _push_lists(self, changes: dict, description: str, notify=None) -> None:
+        """Push one undoable replacement of project lists."""
+        self._undo_stack.push(PanelEditCommand(
+            self._project, changes, description, notify or self._refresh_all))
+
+    def _sync_live_feeds(self) -> None:
+        """Make panel and fetcher match ``project.live_layers`` (also after undo)."""
+        previous = self._live_configs
+        current = {layer.id: layer.model_dump() for layer in self._project.live_layers}
+        self._live_configs = current
+        for layer_id in previous.keys() - current.keys():
+            self._fetcher.stop(layer_id)
+            self._canvas.clear_live_positions(layer_id)
+            self._live_trails.pop(layer_id, None)
+            self._live_panel.clear_layer(layer_id)
+        self._live_panel.load_layers(self._project.live_layers)
+        for layer in self._project.live_layers:
+            if previous.get(layer.id) == current[layer.id]:
+                continue
+            if layer.visible:
+                self._fetcher.start(layer)   # restarts with the new config
+                self._live_panel.set_status(layer.id, "polling")
+            else:
+                self._fetcher.stop(layer.id)
+                self._canvas.clear_live_positions(layer.id)
+                self._live_panel.set_status(layer.id, "paused")
+        self._update_hub()
+
     def _cmd_add_live_feed(self) -> None:
         dlg = LiveLayerDialog(parent=self)
         if dlg.exec() == dlg.DialogCode.Accepted:
-            layer = dlg.result_layer()
-            self._project.live_layers.append(layer)
-            self._project.mark_modified()
-            self._live_panel.load_layers(self._project.live_layers)
-            if layer.visible:
-                self._fetcher.start(layer)
-                self._live_panel.set_status(layer.id, "polling")
+            layers = [*self._project.live_layers, dlg.result_layer()]
+            self._hub.show_section("live")
+            self._push_lists({"live_layers": layers}, t("Add live feed"), self._sync_live_feeds)
 
     def _cmd_edit_live_feed(self, layer_id: str) -> None:
         existing = next(
@@ -1755,19 +2212,8 @@ class MainWindow(QMainWindow):
         dlg = LiveLayerDialog(layer=existing, parent=self)
         if dlg.exec() == dlg.DialogCode.Accepted:
             updated = dlg.result_layer()
-            idx = next(
-                i for i, l in enumerate(self._project.live_layers) if l.id == layer_id
-            )
-            self._project.live_layers[idx] = updated
-            self._project.mark_modified()
-            self._live_panel.load_layers(self._project.live_layers)
-            if updated.visible:
-                self._fetcher.start(updated)   # restarts with new config
-                self._live_panel.set_status(layer_id, "polling")
-            else:
-                self._fetcher.stop(layer_id)
-                self._canvas.clear_live_positions(layer_id)
-                self._live_panel.set_status(layer_id, "paused")
+            layers = [updated if l.id == layer_id else l for l in self._project.live_layers]
+            self._push_lists({"live_layers": layers}, t("Edit live feed"), self._sync_live_feeds)
 
     def _cmd_toggle_live_feed(self, layer_id: str) -> None:
         if self._fetcher.is_active(layer_id):
@@ -1783,30 +2229,21 @@ class MainWindow(QMainWindow):
                 self._live_panel.set_status(layer_id, "polling")
 
     def _cmd_remove_live_feed(self, layer_id: str) -> None:
-        reply = QMessageBox.question(
+        reply = ask_question(
             self,
             t("remove_live_feed"),
             t("confirm_remove_live_feed"),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        self._fetcher.stop(layer_id)
-        self._canvas.clear_live_positions(layer_id)
-        self._live_trails.pop(layer_id, None)
-        self._project.live_layers = [
-            l for l in self._project.live_layers if l.id != layer_id
-        ]
-        self._project.mark_modified()
-        self._live_panel.clear_layer(layer_id)
+        layers = [l for l in self._project.live_layers if l.id != layer_id]
+        self._push_lists({"live_layers": layers}, t("Remove live feed"), self._sync_live_feeds)
 
     def _cmd_manage_live_feeds(self) -> None:
         """Focus the live feeds dock panel."""
-        for dock in self.findChildren(QDockWidget):
-            if dock.widget() is self._live_panel:
-                dock.show()
-                dock.raise_()
-                break
+        self._hub.show_section("live")
 
     def _on_live_positions_updated(self, layer_id: str, positions: list) -> None:
         # Cap to live_max_markers (ordered by first arriving)
@@ -1861,6 +2298,180 @@ class MainWindow(QMainWindow):
         dlg = OgcBrowserDialog(on_add_wfs=_on_add_wfs, parent=self)
         dlg.exec()
 
+    # ── WMS image layers + Identify ─────────────────────────────────────────────
+
+    def _on_identify(self, lat: float, lon: float) -> None:
+        from bimap.engine.wms_image import is_image_source
+        sources = {str(ds.id): ds for ds in self._project.data_sources if is_image_source(ds)}
+        items = [
+            (layer.name, dict(sources[layer.source_id].connection))
+            for layer in self._project.data_layers
+            if layer.visible and layer.source_id in sources
+            and sources[layer.source_id].connection.get("identify")
+        ]
+        metres_per_pixel = 156543.03392 / 2 ** self._canvas.zoom     # Web Mercator units
+        for _name, conn in items:
+            if conn.get("identify_scale") == "view":
+                conn["identify_half"] = f"{50 * metres_per_pixel:.2f}"
+        if not items:
+            self.statusBar().showMessage(
+                t("Identify needs an active image layer with queries (e.g. Catastro or SIGPAC)."), 6000)
+            return
+        if getattr(self, "_identify_dlg", None) is None:
+            from bimap.ui.dialogs.identify_dialog import IdentifyDialog
+            self._identify_dlg = IdentifyDialog(self)
+        self._identify_dlg.start(lat, lon, items)
+
+    def _on_identify_feature(self, source_id: str, row_index: int) -> None:
+        """Identify tool over a point of a data layer: show its attributes in the viewer."""
+        from bimap.data.open_data_catalog import field_label
+        rows = self._canvas._data_layer_rows.get(source_id, [])
+        if not 0 <= row_index < len(rows):
+            return
+        row = rows[row_index]
+        ds = next((s for s in self._project.data_sources if str(s.id) == source_id), None)
+        pairs = [(field_label(k), str(v)) for k, v in row.items()
+                 if not k.startswith("_") and v not in (None, "")]
+        title = str(row.get("título") or row.get("nombre") or "") or (ds.name if ds else "")
+        where = f"{ds.name} · " if ds and title != ds.name else ""
+        if row.get("_lat") and row.get("_lon"):
+            where += f"{row['_lat']}, {row['_lon']}"
+        if getattr(self, "_identify_dlg", None) is None:
+            from bimap.ui.dialogs.identify_dialog import IdentifyDialog
+            self._identify_dlg = IdentifyDialog(self)
+        self._identify_dlg.show_record(title, where, pairs)
+        self._canvas.select_data_feature(source_id, row_index)
+
+    def _on_image_layer_error(self, source_id: str, message: str) -> None:
+        name = next((ds.name for ds in self._project.data_sources if str(ds.id) == source_id), "")
+        self.statusBar().showMessage(f"{name}: {message}", 8000)
+
+    def _cmd_explore_open_data(self) -> None:
+        from bimap.ui.dialogs.explore_dialog import ExploreDialog
+        dlg = ExploreDialog(added=self._added_catalog_ids(), parent=self)
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        if dlg.own_data_requested:
+            self._cmd_add_data_source()
+        elif dlg.customise_requested:
+            self._cmd_open_data_catalog()
+        elif dlg.selected_entry is not None:
+            self._add_catalog_entry(dlg.selected_entry)
+
+    def _find_catalog_source(self, entry) -> "DataSource | None":
+        wanted = entry.build_data_source()
+        return next(
+            (ds for ds in self._project.data_sources
+             if ds.source_type == wanted.source_type and ds.connection == wanted.connection),
+            None,
+        )
+
+    def _added_catalog_ids(self) -> set[str]:
+        from bimap.data.open_data_catalog import build_catalog
+        return {e.id for e in build_catalog().sources if self._find_catalog_source(e)}
+
+    def _add_catalog_entry(self, entry) -> None:
+        """Add a catalogue layer (once) and move the map to where it can be seen."""
+        from bimap.data.open_data_catalog import target_view
+        view = target_view(
+            entry.id, self._canvas.center_lat, self._canvas.center_lon, self._canvas.zoom)
+        self._canvas.set_viewport(*view)   # area-limited sources download what is on screen
+        existing = self._find_catalog_source(entry)
+        if existing is None:
+            ds = entry.build_data_source()
+            self._add_data_source_from_model(ds)
+            self._canvas.set_viewport(*view)   # adding may have zoomed out to the whole extent
+            if ds.last_error:
+                self.statusBar().showMessage(f"{ds.name}: {ds.last_error}", 8000)
+                return
+        if entry.build_data_source().connection.get("identify"):
+            self._canvas.set_tool(ToolMode.IDENTIFY)
+            self.statusBar().showMessage(t("Click on the map to see the data of that spot."), 8000)
+        elif existing is not None:
+            self.statusBar().showMessage(
+                t("This layer is already in your project. Check that it is visible in Layers."), 8000)
+
+    @staticmethod
+    def _catalog_id_of(ds) -> str:
+        from bimap.data.open_data_catalog import build_catalog
+        for entry in build_catalog().sources:
+            wanted = entry.build_data_source()
+            if wanted.source_type == ds.source_type and wanted.connection == ds.connection:
+                return entry.id
+        return ""
+
+    def _style_catalog_layer(self, entry_id: str, source_id: str) -> None:
+        """Opacity and stacking order for a freshly added catalogue layer."""
+        from bimap.data.open_data_catalog import LAYER_OPACITY, LAYER_STYLE, is_backdrop
+        layers = self._project.data_layers
+        layer = next((dl for dl in layers if dl.source_id == source_id), None)
+        if layer is None:
+            return
+        layer.opacity = LAYER_OPACITY.get(entry_id, 1.0)
+        style = LAYER_STYLE.get(entry_id)
+        if style:
+            from bimap.models.data_layer import ColorRule
+            layer.label_template = style["label_template"]
+            layer.tooltip_template = style.get("tooltip_template", "")
+            layer.icon = style["icon"]
+            layer.icon_size = style["icon_size"]
+            layer.icon_color = style["icon_color"]
+            layer.color_column = style["color_column"]
+            layer.color_rules = [ColorRule(threshold=th, color=c) for th, c in style["rules"]]
+        if is_backdrop(entry_id):
+            layers.remove(layer)
+            layers.insert(0, layer)
+        self._layers_panel.refresh(self._project)
+        self._canvas.update()
+
+    def _cmd_advanced_sources(self) -> None:
+        from bimap.ui.dialogs.advanced_sources_dialog import AdvancedSourcesDialog
+        dlg = AdvancedSourcesDialog(self._advanced_source_actions(), parent=self)
+        if dlg.exec() == dlg.DialogCode.Accepted and dlg.selected is not None:
+            dlg.selected()
+
+    def _advanced_source_actions(self):
+        return [
+            (t("Your own data"), [
+                (t("Add Data Source…"),
+                 t("Connect a file, database, API or OGC service (WFS) as a data source"),
+                 self._cmd_add_data_source),
+                (t("Browse OGC Catalog…"),
+                 t("Search an OGC CSW catalogue (e.g. IDEE Spain) and add WFS layers as data sources"),
+                 self._cmd_ogc_browser),
+                (t("Open Data Catalog…"),
+                 t("Add a catalogue layer after editing its parameters"),
+                 self._cmd_open_data_catalog),
+            ]),
+            (t("Live Feeds"), [
+                (t("Add Live Feed…"),
+                 t("Follow moving positions in real time (vehicles, people, devices)"),
+                 self._cmd_add_live_feed),
+                (t("Manage Live Feeds…"),
+                 t("Edit, pause or remove the live feeds of this project"),
+                 self._cmd_manage_live_feeds),
+            ]),
+            (t("Source Packs"), [
+                (t("Import Source Pack…"),
+                 t("Open a .bsp source pack file and add its entries as data sources"),
+                 self._cmd_import_source_pack),
+                (t("Export Source Pack…"),
+                 t("Bundle selected project data sources into a shareable .bsp pack file"),
+                 self._cmd_export_source_pack),
+            ]),
+        ]
+
+    def _cmd_open_data_catalog(self) -> None:
+        from bimap.data.open_data_catalog import build_catalog
+        from bimap.ui.dialogs.source_pack_dialog import SourcePackImportDialog
+        dlg = SourcePackImportDialog(
+            on_add_source=self._add_data_source_from_model,
+            initial_pack=build_catalog(),
+            parent=self,
+        )
+        dlg.setWindowTitle(t("Open Data Catalog"))
+        dlg.exec()
+
     def _cmd_import_source_pack(self) -> None:
         from bimap.ui.dialogs.source_pack_dialog import SourcePackImportDialog
         dlg = SourcePackImportDialog(
@@ -1886,114 +2497,232 @@ class MainWindow(QMainWindow):
         """Shared helper used by _cmd_add_data_source and OGC browser."""
         try:
             connector = build_connector(ds)
-            connector.connect()
         except (ValueError, NotImplementedError) as exc:
             ds.last_error = str(exc)
             connector = None
-        # Grab geographic extent from the connector right after connect()
-        if connector:
-            ext = connector.get_extent()
-            if ext:
-                ds.extent = ext
-        notify = lambda: (
-            self._data_panel.refresh(self._project),
-            self._source_label.setText(f"Sources: {len(self._project.data_sources)}"),
-        )
         cmd = AddDataSourceCommand(
-            self._project, ds, self._refresh_manager, connector, notify
+            self._project, ds, self._refresh_manager, connector, self._refresh_data
         )
         self._undo_stack.push(cmd)
-        # Auto-create a DataLayer display overlay for this source
-        if not any(dl.source_id == str(ds.id) for dl in self._project.data_layers):
-            from bimap.models.data_layer import DataLayer
-            self._project.data_layers.append(
-                DataLayer(name=ds.name, source_id=str(ds.id))
-            )
-            self._layers_panel.refresh(self._project)
+        entry_id = self._catalog_id_of(ds)
+        if entry_id:                           # catalogue layers start with their own look
+            self._style_catalog_layer(entry_id, str(ds.id))
+        self._hub.show_section("data")
         # Fly to extent immediately (even before data is fetched)
-        if ds.extent:
+        self._canvas.refresh_images()          # WMS image layers draw immediately
+        if connector is None:
+            return
+        # The service is contacted in the background: the window stays usable even if
+        # the server is slow or down.
+        sid = str(ds.id)
+        self.statusBar().showMessage(t("Connecting to {name}…").format(name=ds.name), 4000)
+        self._refresh_manager.connect_async(
+            connector, lambda ext, err: self._on_source_connected(sid, ext, err))
+
+    def _on_source_connected(self, source_id: str, extent, error: str) -> None:
+        """Finish adding a source once its (background) connect() has answered."""
+        ds = self._find_source(source_id)
+        if ds is None:                       # removed / undone while connecting
+            return
+        if error:
+            self._on_refresh_error(source_id, error)
+            return
+        if extent:
+            ds.extent = extent
+        tracked = ds.connection.get("viewport_bbox") == "true"
+        if ds.extent and not tracked:
             self._canvas.fit_to_extent(*ds.extent)
-        # Auto-fetch immediately so WFS features appear right away
-        self._refresh_manager.refresh_now(str(ds.id))
+        if tracked:
+            self._on_wfs_viewport_refresh()   # fetch only what is on screen
+        else:
+            self._refresh_manager.refresh_now(source_id)
 
     def _cmd_add_data_source(self) -> None:
         dlg = DataSourceDialog(parent=self)
         if dlg.exec() == dlg.DialogCode.Accepted:
             self._add_data_source_from_model(dlg.source)
 
-    def _cmd_add_wfs_source(self) -> None:
-        """Open DataSourceDialog pre-set to WFS type."""
-        from bimap.models.data_source import DataSource, SourceType
-        ds = DataSource(source_type=SourceType.WFS)
-        dlg = DataSourceDialog(ds, parent=self)
-        if dlg.exec() == dlg.DialogCode.Accepted:
-            self._add_data_source_from_model(dlg.source)
+    def _refresh_data(self) -> None:
+        """Sync every view that shows data sources."""
+        self._data_panel.refresh(self._project)
+        self._layers_panel.refresh(self._project)
+        self._source_label.set_value(str(len(self._project.data_sources)))
+        self._canvas.refresh_images()
+        self._canvas.update()
+        self._update_hub()
 
     def _cmd_edit_data_source(self, source_id: str) -> None:
         ds = self._find_source(source_id)
         if not ds:
             return
         dlg = DataSourceDialog(copy.deepcopy(ds), parent=self)
-        if dlg.exec() == dlg.DialogCode.Accepted:
-            idx = next(i for i, s in enumerate(self._project.data_sources)
-                       if str(s.id) == source_id)
-            self._project.data_sources[idx] = dlg.source
-            self._project.mark_modified()
-            self._data_panel.refresh(self._project)
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        updated = dlg.source
+        try:
+            connector = build_connector(updated)
+        except (ValueError, NotImplementedError) as exc:
+            updated.last_error = str(exc)
+            connector = None
+        self._undo_stack.push(EditDataSourceCommand(
+            self._project, updated, self._refresh_manager, connector, self._refresh_data))
+        if connector is not None:
+            # RefreshWorker connects in its own thread when the connector needs it.
+            self._refresh_manager.refresh_now(source_id)
 
     def _cmd_remove_data_source(self, source_id: str) -> None:
-        notify = lambda: (
-            self._data_panel.refresh(self._project),
-            self._source_label.setText(f"Sources: {len(self._project.data_sources)}"),
-        )
-        cmd = RemoveDataSourceCommand(
-            self._project, source_id, self._refresh_manager, notify
-        )
-        self._undo_stack.push(cmd)
+        ds = self._find_source(source_id)
+        if not ds or ask_question(
+            self,
+            t("Confirm Remove"),
+            t("Remove '{name}'?").format(name=ds.name),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._undo_stack.push(RemoveDataSourceCommand(
+            self._project, source_id, self._refresh_manager, self._refresh_data))
+
+    def _on_data_layer_action(self, action: str, source_id: str) -> None:
+        match action:
+            case "go_to":
+                self._on_fit_data_source(source_id)
+            case "refresh":
+                self._refresh_manager.refresh_now(source_id)
+            case "remove":
+                self._cmd_remove_data_source(source_id)
+            case "style":
+                self._cmd_style_data_layer(source_id)
+            case "inspect":
+                self._cmd_inspect_data_source(source_id)
+
+    def _cmd_style_data_layer(self, source_id: str) -> None:
+        """Let the user choose label, icon, size and colour thresholds of a data layer."""
+        self._cmd_inspect_data_source(source_id, style_tab=True)
+
+    def _cmd_inspect_data_source(self, source_id: str, style_tab: bool = False) -> None:
+        """Data Studio: browse rows, profile columns, style the layer in one place."""
+        from bimap.ui.dialogs.data_studio_dialog import DataStudioDialog
+        ds = self._find_source(source_id)
+        if ds is None:
+            return
+        layer = next((dl for dl in self._project.data_layers if dl.source_id == source_id), None)
+        rows = self._canvas._data_layer_rows.get(source_id, [])
+        dlg = DataStudioDialog(ds, layer, rows, parent=self, open_style=style_tab)
+
+        def current_rows() -> list:
+            return self._canvas._data_layer_rows.get(source_id, [])
+
+        def on_arrived(sid: str, _rows: list) -> None:
+            if sid == source_id and (fresh := self._find_source(source_id)) is not None:
+                dlg.reload(fresh, current_rows())
+
+        def on_started(sid: str) -> None:
+            if sid == source_id:
+                dlg.set_busy(True)
+
+        def on_failed(sid: str, _message: str) -> None:
+            if sid == source_id:
+                dlg.set_busy(False)
+
+        def on_edit() -> None:
+            self._cmd_edit_data_source(source_id)
+            if (fresh := self._find_source(source_id)) is not None:
+                dlg.reload(fresh, current_rows())
+
+        manager = self._refresh_manager
+        manager.data_refreshed.connect(on_arrived)
+        manager.refresh_started.connect(on_started)
+        manager.refresh_error.connect(on_failed)
+        dlg.refresh_requested.connect(lambda: manager.refresh_now(source_id))
+        dlg.edit_requested.connect(on_edit)
+        try:
+            accepted = dlg.exec() == dlg.DialogCode.Accepted
+        finally:
+            manager.data_refreshed.disconnect(on_arrived)
+            manager.refresh_started.disconnect(on_started)
+            manager.refresh_error.disconnect(on_failed)
+        if not accepted or layer is None:
+            return
+        layer = next((dl for dl in self._project.data_layers if dl.source_id == source_id), layer)
+        changes = [("data_layers", str(layer.id), attr, value)
+                   for attr, value in dlg.values().items() if getattr(layer, attr) != value]
+        if changes:
+            self._undo_stack.push(SetViewStateCommand(
+                self._project, changes, t("Change layer style"), self._after_data_layer_change))
+        if dlg.requested_action == "fly":
+            self._on_fit_data_source(source_id)
 
     def _cmd_refresh_all_sources(self) -> None:
         for ds in self._project.data_sources:
             if ds.enabled:
                 self._refresh_manager.refresh_now(str(ds.id))
 
-    def _cmd_extension_library(self) -> None:
-        """Open the Extension Library manager dialog for the current project."""
-        from bimap.ui.dialogs.extension_manager_dialog import ExtensionManagerDialog
-        dlg = ExtensionManagerDialog(
-            library=list(getattr(self._project, "extension_library", [])),
+    def _cmd_extensions(self, page: str = "forms") -> None:
+        """Open the Forms window or the Extension Manager."""
+        from bimap.ui.dialogs.extensions_dialog import ExtensionsDialog
+        element, etype = None, ""
+        if self._selected and self._selected[0] in ("zone", "keypoint"):
+            etype = self._selected[0]
+            element = self._find_element(*self._selected)
+        target = None
+        if element:
+            name = getattr(element, "name", "") or getattr(
+                getattr(element, "info_card", None), "title", "")
+            target = (etype, name or str(element.id)[:8])
+        dlg = ExtensionsDialog(
+            library=self._project.extension_library,
+            designs=self._project.form_designs,
+            elements=[*self._project.zones, *self._project.keypoints],
+            target=target,
+            page=page,
+            learning=self._hub.learning(),
             parent=self,
         )
-        if dlg.exec():
-            self._project.extension_library = dlg.library
-            self._project.mark_modified()
-            # Refresh the properties panel so newly added templates appear
-            # immediately in the "Set/Edit Extension" picker
-            if self._selected:
-                etype, eid = self._selected
-                element = self._find_element(etype, eid)
-                if element:
-                    self._props_panel.show_element(element, etype)
+        if not dlg.exec():
+            return
+        changes = {
+            attr: new_value
+            for attr, new_value in (("extension_library", dlg.library),
+                                    ("form_designs", dlg.designs))
+            if new_value != getattr(self._project, attr)
+        }
+        form = next((f for f in dlg.designs if str(f.id) == dlg.assigned_form_id), None)
+        extension = dlg.assigned_extension
+        if not (changes or form or extension):
+            return
+        self._undo_stack.beginMacro(t("Edit viewers"))
+        if changes:
+            self._undo_stack.push(SetProjectListsCommand(
+                self._project, changes, t("Edit viewers"), self._refresh_all))
+        if element and form:
+            eid = str(element.id)
+            self._on_property_changed(etype, eid, "form_design_id", str(form.id))
+            for field in form.fields:
+                if field.label not in self._find_element(etype, eid).metadata:
+                    self._undo_stack.push(SetMetadataCommand(
+                        self._project, etype, eid, field.label,
+                        field.default_value, self._notify_canvas))
+        if element and extension:
+            eid = str(element.id)
+            self._on_property_changed(etype, eid, "extension_html", extension.html)
+            self._on_property_changed(etype, eid, "extension_name", extension.name)
+        self._undo_stack.endMacro()
+        # Pickers in the properties panel list the new forms and templates
+        current = self._find_element(etype, str(element.id)) if element else None
+        if current:
+            self._props_panel.show_element(current, etype)
+        else:
+            self._props_panel.refresh_current()
 
-    def _cmd_form_designer(self) -> None:
-        """Open the Form Designer dialog."""
-        from bimap.ui.dialogs.form_designer_dialog import FormDesignerDialog
-        dlg = FormDesignerDialog(
-            designs=list(getattr(self._project, "form_designs", [])),
-            parent=self,
-        )
-        if dlg.exec():
-            self._project.form_designs = dlg.designs
-            self._project.mark_modified()
-            # Refresh properties panel regardless of whether an element is selected,
-            # so the Form picker combo updates immediately after creating new forms.
-            if self._selected:
-                etype, eid = self._selected
-                element = self._find_element(etype, eid)
-                if element:
-                    self._props_panel.show_element(element, etype)
-            else:
-                # Panel is showing an element that isn't tracked as _selected
-                self._props_panel.refresh_current()
+    def _cmd_show_manual(self) -> None:
+        from bimap.ui.dialogs.manual_dialog import ManualDialog
+        dlg = getattr(self, "_manual_dialog", None)
+        if dlg is None:
+            dlg = self._manual_dialog = ManualDialog(self)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def _cmd_about(self) -> None:
         self._about_click_count += 1
@@ -2032,6 +2761,7 @@ class MainWindow(QMainWindow):
         """Live-apply changed preferences without requiring a restart."""
         old = self._prefs
         self._prefs = new_prefs
+        new_prefs.learning_mode = self._prefs.learning_mode
         save_user_settings(new_prefs)
         set_icon_font_family(new_prefs.keypoint_icon_font_family)
 
@@ -2105,8 +2835,7 @@ class MainWindow(QMainWindow):
         if mode == "keypoint":
             lat, lon = coords[0]
             kp = Keypoint(lat=lat, lon=lon)
-            cmd = AddKeypointCommand(self._project, kp, self._notify_canvas)
-            self._undo_stack.push(cmd)
+            self._add_new_element(AddKeypointCommand, kp, self._notify_canvas)
             self._project.mark_modified()
             self._canvas.set_viewport(lat, lon, self._canvas.zoom)
         else:
@@ -2114,8 +2843,7 @@ class MainWindow(QMainWindow):
                 zone_type=ZoneType.POLYGON,
                 coordinates=[LatLon(lat=lat, lon=lon) for lat, lon in coords],
             )
-            cmd = AddZoneCommand(self._project, zone, self._notify_canvas)
-            self._undo_stack.push(cmd)
+            self._add_new_element(AddZoneCommand, zone, self._notify_canvas)
             self._project.mark_modified()
             # Navigate to centroid
             clat = sum(c[0] for c in coords) / len(coords)
@@ -2130,7 +2858,95 @@ class MainWindow(QMainWindow):
     # ── Event handlers ─────────────────────────────────────────────────────────
 
     def _on_tool_selected(self, mode: str) -> None:
-        self._canvas.set_tool(ToolMode(mode))
+        self._activate_tool(ToolMode(mode))
+
+    def _activate_tool(self, mode: ToolMode) -> None:
+        """Switch tool; markers ask for their type first."""
+        if mode == ToolMode.DRAW_KEYPOINT:
+            self._choose_key_point_type()
+        else:
+            self._canvas.set_tool(mode)
+
+    def _choose_key_point_type(self) -> None:
+        """Marker library: pick one (configuring it first if wanted), then place it."""
+        current = self._armed_preset.id if self._armed_preset else ""
+        while True:
+            dlg = TypePickerDialog(self._project, current, self)
+            if dlg.exec() != QDialog.DialogCode.Accepted or dlg.choice() is None:
+                # The toolbar button is already checked; put the real tool back.
+                self._toolbar.set_tool(self._canvas._interaction.tool)
+                return
+            if dlg.choice()[0] != "configure":
+                break
+            current = self._configure_marker(*dlg.choice()[1:]) or current
+        kind, *args = dlg.choice()
+        if kind == "project":
+            self._on_marker_activated(args[0])
+        elif kind == "new":
+            preset = args[0]
+            self._on_palette_change(
+                {"symbol_palette": [*self._project.symbol_palette, preset]},
+                t("Add marker type"))
+            self._on_marker_activated(preset.id)
+        elif kind == "pack":
+            self._place_from_pack(*args)
+        else:
+            self._armed_preset = None
+            self._canvas.sticky_keypoint_tool = False
+            self._canvas.set_tool(ToolMode.DRAW_KEYPOINT)
+            self._toolbar.set_tool(ToolMode.DRAW_KEYPOINT)
+            self.statusBar().clearMessage()
+
+    def _import_from_pack(self, template_id: str, icon: str):
+        """Add one pack marker to the project (undoable) and return it."""
+        lists = snapshot_lists(self._project)
+        if merge_template_into(lists, template_id, only_icon=icon).total:
+            self._on_palette_change(lists, t("Add marker type"))
+        return next((p for p in self._project.symbol_palette if p.icon == icon), None)
+
+    def _place_from_pack(self, template_id: str, icon: str) -> None:
+        preset = self._import_from_pack(template_id, icon)
+        if preset is not None:
+            self._on_marker_activated(preset.id)
+
+    def _configure_marker(self, source: str, *args) -> str:
+        """Edit a library marker (form, viewer, look); return its id."""
+        preset = (self._import_from_pack(*args) if source == "pack"
+                  else self._find_marker_preset(args[0]))
+        if preset is None:
+            return ""
+        dlg = MarkerPresetDialog(self._project, preset, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            edited = dlg.preset()
+            self._on_palette_change(
+                {"symbol_palette": [edited if p.id == preset.id else p
+                                    for p in self._project.symbol_palette]},
+                t("Edit marker type"))
+        return preset.id
+
+    def manage_library(self, page: str, parent: QWidget | None = None) -> str:
+        """Open the Forms / Viewer window from a settings block.
+
+        Returns the id of the form or viewer created there, or ``""``.
+        """
+        from bimap.ui.dialogs.extensions_dialog import ExtensionsDialog
+        attr = "form_designs" if page == "forms" else "extension_library"
+        before = {str(item.id) for item in getattr(self._project, attr)}
+        dlg = ExtensionsDialog(
+            library=self._project.extension_library,
+            designs=self._project.form_designs,
+            elements=[*self._project.zones, *self._project.keypoints],
+            page=page,
+            learning=self._hub.learning(),
+            parent=parent or self,
+        )
+        if not dlg.exec():
+            return ""
+        value = dlg.designs if page == "forms" else dlg.library
+        if value != getattr(self._project, attr):
+            self._on_palette_change({attr: value}, t("Edit viewers"))
+        created = [str(item.id) for item in value if str(item.id) not in before]
+        return created[-1] if created else ""
 
     def _on_provider_changed(self, key: str) -> None:
         self._canvas.set_tile_provider(key)
@@ -2140,13 +2956,13 @@ class MainWindow(QMainWindow):
         self._project.map_state.center_lat = lat
         self._project.map_state.center_lon = lon
         self._project.map_state.zoom = zoom
-        self._zoom_label.setText(f"Zoom: {zoom}")
+        self._zoom_label.set_value(str(zoom))
         # Re-fetch viewport-tracked WFS sources after pan/zoom settles
         self._wfs_viewport_debounce.start()
 
     def _on_wfs_viewport_refresh(self) -> None:
         """Re-fetch WFS sources that have viewport_bbox=true with the current viewport as bbox."""
-        from bimap.data.wfs_source import WfsSource
+        from bimap.engine.export_data import make_viewport_connector
         from bimap.engine.tile_math import pixel_to_lat_lon
         from bimap.models.data_source import SourceType
 
@@ -2162,28 +2978,24 @@ class MainWindow(QMainWindow):
         max_lat = max(lat_tl, lat_br)
         min_lon = min(lon_tl, lon_br)
         max_lon = max(lon_tl, lon_br)
-        bbox_str = f"{min_lon:.6f},{min_lat:.6f},{max_lon:.6f},{max_lat:.6f}"
-
         for ds in getattr(self._project, "data_sources", []):
             if ds.source_type != SourceType.WFS:
                 continue
             if ds.connection.get("viewport_bbox") != "true":
                 continue
-            connector = WfsSource(
-                url=ds.connection.get("url", ""),
-                type_name=ds.connection.get("type_name", ""),
-                max_features=int(ds.connection.get("max_features", 500) or 500),
-                bbox=bbox_str,
-                cql_filter=ds.connection.get("cql_filter", ""),
-            )
+            connector = make_viewport_connector(
+                ds, (min_lat, min_lon, max_lat, max_lon))
             self._refresh_manager.update_connector(str(ds.id), connector)
             self._refresh_manager.refresh_now(str(ds.id))
 
     def _on_coords_changed(self, lat: float, lon: float) -> None:
-        self._coord_label.setText(f"Lat: {lat:.5f}  Lon: {lon:.5f}")
+        self._coord_label.set_value(f"{lat:.5f}, {lon:.5f}")
 
     def _on_draw_finished(self, element_type: str, element: Any) -> None:
+        if element_type == "keypoint" and self._armed_preset is not None:
+            apply_preset_to_keypoint(element, self._armed_preset)
         if element_type == "keypoint":
+            apply_form_defaults(element, self._project.form_designs)
             element.metadata.setdefault("lat", str(round(element.lat, 6)))
             element.metadata.setdefault("lon", str(round(element.lon, 6)))
 
@@ -2197,32 +3009,41 @@ class MainWindow(QMainWindow):
         # coordinate rebuild so the JSON reflects the final positions.
         _update_geo_space_attr(element)
 
-        notify = self._refresh_all
-        match element_type:
-            case "zone":
-                cmd = AddZoneCommand(self._project, element, notify)
-            case "keypoint":
-                cmd = AddKeypointCommand(self._project, element, notify)
-            case "annotation":
-                cmd = AddAnnotationCommand(self._project, element, notify)
-            case _:
-                return
-        self._undo_stack.push(cmd)
+        command_class = {
+            "zone": AddZoneCommand,
+            "keypoint": AddKeypointCommand,
+            "annotation": AddAnnotationCommand,
+        }.get(element_type)
+        if command_class is None:
+            return
+        self._add_new_element(command_class, element, self._refresh_all)
         # Auto-select newly created element
         self._on_element_selected(element_type, str(element.id))
+        if element_type == "zone" and getattr(self, "_map_book_pending", False) \
+                and element.zone_type != ZoneType.LINE:
+            self._map_book_pending = False
+            self._canvas.set_tool(ToolMode.SELECT)
+            self._toolbar.set_tool(ToolMode.SELECT)
+            QTimer.singleShot(250, self._cmd_generate_map_book)
 
     def _on_element_selected(self, element_type: str, element_id: str) -> None:
         if not element_type or not element_id:
             self._selected = None
+            self._palette_panel.set_selected_keypoint(None)
+            self._keynotes_panel.select_keypoint(None)
             self._props_panel.clear()
             self._canvas.select_element("", "")
             self._layers_panel.select_element("", "")
             return
         self._selected = (element_type, element_id)
         element = self._find_element(element_type, element_id)
+        self._palette_panel.set_selected_keypoint(
+            element if element is not None and element_type == "keypoint" else None)
+        self._keynotes_panel.select_keypoint(
+            element_id if element_type == "keypoint" else None)
         if element:
             self._props_panel.show_element(element, element_type)
-            self._props_dock.raise_()
+            self._hub.show_section("inspector", expand=False)
         self._layers_panel.select_element(element_type, element_id)
         self._canvas.select_element(element_type, element_id)
 
@@ -2238,7 +3059,7 @@ class MainWindow(QMainWindow):
         element = self._find_element(element_type, element_id)
         if element:
             self._props_panel.show_element(element, element_type)
-            self._props_dock.raise_()
+            self._hub.show_section("inspector", expand=False)
         if len(items) == 1:
             self._canvas.select_element(element_type, element_id)
 
@@ -2259,7 +3080,54 @@ class MainWindow(QMainWindow):
 
         # Show in properties panel
         self._props_panel.show_element(row_data, "data_feature")
-        self._props_dock.raise_()
+        self._hub.show_section("inspector", expand=False)
+
+    # ── Palette (drag & drop presets) ─────────────────────────────────────────
+
+    def _on_palette_change(self, changes: dict, description: str) -> None:
+        """Apply a palette / pack edit as one undoable step."""
+        self._undo_stack.push(
+            SetProjectListsCommand(self._project, changes, description, self._refresh_all)
+        )
+
+    def _find_marker_preset(self, preset_id: str):
+        return next((p for p in self._project.symbol_palette if p.id == preset_id), None)
+
+    def _on_preset_dropped(self, kind: str, key: str, lat: float, lon: float,
+                           px: float, py: float) -> None:
+        """A palette item was dropped on the map."""
+        if kind == "marker":
+            preset = self._find_marker_preset(key)
+            if preset is not None:
+                self._on_draw_finished("keypoint", keypoint_from_preset(preset, lat, lon))
+        elif kind == "style":
+            hit_type, hit_id = self._canvas._hit_test(px, py)
+            if hit_type == "zone" and hit_id:
+                self._on_preset_applied("zone", hit_id, key)
+            else:
+                self.statusBar().showMessage(
+                    t("Drop a style onto a zone or line to apply it."), 4000)
+
+    def _on_marker_activated(self, preset_id: str) -> None:
+        """Double-click in the palette: place that marker on each map click."""
+        preset = self._find_marker_preset(preset_id)
+        if preset is None:
+            return
+        self._armed_preset = preset
+        self._canvas.sticky_keypoint_tool = True
+        self._canvas.set_tool(ToolMode.DRAW_KEYPOINT)
+        self._toolbar.set_tool(ToolMode.DRAW_KEYPOINT)
+        self._canvas.setFocus()
+        self.statusBar().showMessage(
+            t("Click on the map to place '{name}'. Press Esc to stop.").format(name=preset.label))
+
+    def _on_style_activated(self, name: str) -> None:
+        """Double-click on a style: apply it to the selected zone."""
+        if self._selected and self._selected[0] == "zone":
+            self._on_preset_applied("zone", self._selected[1], name)
+        else:
+            self.statusBar().showMessage(
+                t("Select a zone or line first, or drag the style onto one."), 4000)
 
     def _on_preset_applied(self, element_type: str, element_id: str, preset_name: str) -> None:
         """Apply a named style preset to the selected zone in one undoable step."""
@@ -2305,65 +3173,149 @@ class MainWindow(QMainWindow):
 
     def _on_visibility_changed(self, element_type: str, element_id: str, visible: bool) -> None:
         element = self._find_element(element_type, element_id)
-        if element and hasattr(element, "visible"):
-            element.visible = visible
-            self._project.mark_modified()
-            self._canvas.update()
-            self._on_element_search_text_changed(self._search_bar.element_search_text())
+        attr = {"zone": "zones", "keypoint": "keypoints",
+                "annotation": "annotations"}.get(element_type)
+        if element is None or not attr or element.visible == visible:
+            return
+        self._push_view_state(
+            [(attr, element_id, "visible", visible)], t("Change visibility"))
 
     def _on_data_layer_visibility_changed(self, layer_id: str, visible: bool) -> None:
         """Toggle visibility of a data layer overlay."""
-        for dl in self._project.data_layers:
-            if dl.id == layer_id:
-                dl.visible = visible
-                break
-        self._canvas.update()
-        self._on_element_search_text_changed(self._search_bar.element_search_text())
+        self._set_data_layer(layer_id, "visible", visible, t("Change visibility"))
 
     def _on_data_layer_opacity_changed(self, layer_id: str, opacity: float) -> None:
         """Update opacity of a data layer overlay."""
-        for dl in self._project.data_layers:
-            if dl.id == layer_id:
-                dl.opacity = opacity
-                break
-        self._canvas.update()
+        self._set_data_layer(
+            layer_id, "opacity", opacity, t("Change opacity"), mergeable=True)
 
-    def _on_layer_visibility_changed(self, layer_name: str, visible: bool) -> None:
-        """Toggle visibility of a layer and all its elements."""
-        for layer in self._project.layers:
-            if layer.name == layer_name:
-                layer.visible = visible
-                break
-        for elem in (*self._project.zones, *self._project.keypoints, *self._project.annotations):
-            if getattr(elem, "layer", "Default") == layer_name:
-                elem.visible = visible
-        self._project.mark_modified()
+    def _set_data_layer(self, layer_id: str, attr: str, value: object,
+                        description: str, mergeable: bool = False) -> None:
+        layer = next((dl for dl in self._project.data_layers if dl.id == layer_id), None)
+        if layer is None or getattr(layer, attr) == value:
+            return
+        # Sync in place: rebuilding the tree would destroy the slider being dragged.
+        self._undo_stack.push(SetViewStateCommand(
+            self._project, [("data_layers", str(layer_id), attr, value)], description,
+            self._after_data_layer_change, mergeable))
+
+    def _after_data_layer_change(self) -> None:
+        self._layers_panel.sync_data_layers(self._project)
         self._canvas.update()
-        self._layers_panel.refresh(self._project)
+        self._canvas.refresh_images()
         self._on_element_search_text_changed(self._search_bar.element_search_text())
 
-    def _on_layer_add_requested(self) -> None:
-        name, ok = QInputDialog.getText(self, t("Add Layer"), t("Layer name:"))
-        if not ok or not name.strip():
-            return
+    def _on_layer_visibility_changed(self, layer_name: str, visible: bool) -> None:
+        """Show or hide a layer; elements keep their own checkbox state."""
+        changes = [("layers", layer.name, "visible", visible)
+                   for layer in self._project.layers if layer.name == layer_name]
+        if visible:
+            # Older files hid a layer by unchecking every element in it.
+            members = [(attr, elem)
+                       for attr in ("zones", "keypoints", "annotations")
+                       for elem in getattr(self._project, attr)
+                       if elem.layer == layer_name]
+            if members and not any(elem.visible for _, elem in members):
+                changes += [(attr, str(elem.id), "visible", True) for attr, elem in members]
+        self._push_view_state(changes, t("Change visibility"))
+
+    def _push_view_state(self, changes: list, description: str) -> None:
+        self._undo_stack.push(SetViewStateCommand(
+            self._project, changes, description, self._after_visibility_change))
+
+    def _after_visibility_change(self) -> None:
+        self._canvas.update()
+        # Deferred: this can run inside the tree's own itemChanged signal.
+        QTimer.singleShot(0, self._refresh_layer_tree)
+        self._on_element_search_text_changed(self._search_bar.element_search_text())
+
+    def _refresh_layer_tree(self) -> None:
+        self._project.ensure_layers()
+        self._layers_panel.refresh(self._project)
+        self._layer_label.set_value(self._project.current_layer)
+
+    def _ask_layer_name(self, title: str, current: str = "") -> str:
+        """Prompt for a new, unused layer name; empty string means cancelled."""
+        name, ok = QInputDialog.getText(self, title, t("Layer name:"), text=current)
         name = name.strip()
+        if not ok or not name or name == current:
+            return ""
         if any(lyr.name == name for lyr in self._project.layers):
             QMessageBox.warning(self, t("Duplicate Layer"), t("A layer named '{name}' already exists.").format(name=name))
+            return ""
+        return name
+
+    def _on_layer_add_requested(self) -> None:
+        name = self._ask_layer_name(t("Add Layer"))
+        if not name:
             return
         from bimap.models.layer import Layer
-        self._project.layers.append(Layer(name=name))
-        self._project.mark_modified()
-        self._layers_panel.refresh(self._project)
+        self._push_lists(
+            {"layers": [*self._project.layers, Layer(name=name)], "active_layer": name},
+            t("Add layer"))
+
+    def _on_layer_rename_requested(self, layer_name: str) -> None:
+        if layer_name == DEFAULT_LAYER:
+            return
+        name = self._ask_layer_name(t("Rename Layer"), layer_name)
+        if not name:
+            return
+        changes: dict = {}
+        for attr in ("layers", "zones", "keypoints", "annotations", "symbol_palette"):
+            items = copy.deepcopy(getattr(self._project, attr))
+            key = "name" if attr == "layers" else "layer"
+            for item in items:
+                if getattr(item, key) == layer_name:
+                    setattr(item, key, name)
+            changes[attr] = items
+        if self._project.active_layer == layer_name:
+            changes["active_layer"] = name
+        self._push_lists(changes, t("Rename layer"))
 
     def _on_layer_remove_requested(self, layer_name: str) -> None:
         """Move all elements from *layer_name* to Default, then remove the layer."""
-        for elem in (*self._project.zones, *self._project.keypoints, *self._project.annotations):
-            if getattr(elem, "layer", "Default") == layer_name:
-                elem.layer = "Default"
-        self._project.layers = [lyr for lyr in self._project.layers if lyr.name != layer_name]
+        changes: dict = {
+            "layers": [l for l in self._project.layers if l.name != layer_name]}
+        for attr in ("zones", "keypoints", "annotations"):
+            elements = copy.deepcopy(getattr(self._project, attr))
+            for elem in elements:
+                if elem.layer == layer_name:
+                    elem.layer = DEFAULT_LAYER
+            changes[attr] = elements
+        if self._project.active_layer == layer_name:
+            changes["active_layer"] = DEFAULT_LAYER
+        self._push_lists(changes, t("Remove layer"))
+
+    def _on_active_layer_requested(self, layer_name: str) -> None:
+        """Make *layer_name* the one new elements are drawn on."""
+        if not any(lyr.name == layer_name for lyr in self._project.layers):
+            return
+        self._project.active_layer = layer_name
         self._project.mark_modified()
-        self._layers_panel.refresh(self._project)
-        self._canvas.update()
+        if not self._project.layer_visible(layer_name):
+            self._on_layer_visibility_changed(layer_name, True)
+        # Deferred: this runs inside the tree's own click signal.
+        QTimer.singleShot(0, self._refresh_layer_tree)
+        self.statusBar().showMessage(
+            t("New elements will be added to layer '{layer}'.").format(layer=layer_name), 4000)
+
+    def _add_new_element(self, command_class: type, element: Any, notify) -> None:
+        """Push a user-created element onto its layer, showing that layer if hidden.
+
+        An element that already names another existing layer (a marker type
+        with its own layer) keeps it; anything else goes to the active layer.
+        """
+        if element.layer == DEFAULT_LAYER or not any(
+                lyr.name == element.layer for lyr in self._project.layers):
+            element.layer = self._project.current_layer
+        command = command_class(self._project, element, notify)
+        if self._project.layer_visible(element.layer):
+            self._undo_stack.push(command)
+            return
+        self._undo_stack.beginMacro(command.text())
+        self._on_layer_visibility_changed(element.layer, True)
+        self._undo_stack.push(command)
+        self._undo_stack.endMacro()
 
     def _on_property_changed(self, etype: str, eid: str, field: str, value: Any) -> None:
         """Apply a property edit to the element model."""
@@ -2426,12 +3378,72 @@ class MainWindow(QMainWindow):
                 break
         # Apply metadata key bindings
         self._apply_metadata_bindings(source_id, rows)
+        self._record_sensor_history(source_id, rows)
         self._data_panel.update_source_status(source_id, "")
         self._canvas.update_data_layer_rows(source_id, rows)
         self._on_element_search_text_changed(self._search_bar.element_search_text())
         # Auto-fly to data on first load if there are coordinates
         if is_first_load:
             self._fit_canvas_to_source(source_id, rows)
+
+    # ── Sensors ────────────────────────────────────────────────────────────────
+
+    def _record_sensor_history(self, source_id: str, rows: list) -> None:
+        """Append the fresh readings to the local log (history mode "local")."""
+        from bimap.engine.sensors import SensorHistoryStore, is_sensor_source, record_local_history
+        ds = self._find_source(source_id)
+        if ds is None or not is_sensor_source(ds) or ds.connection.get("history_mode") != "local":
+            return
+        ids = [b.match_value for kp in self._project.keypoints
+               for b in kp.metadata_bindings.values() if b.source_id == source_id]
+        try:
+            record_local_history(ds, rows, SensorHistoryStore(), ids)
+        except Exception as exc:  # noqa: BLE001 - history must never break a refresh
+            self.statusBar().showMessage(f"Sensor history: {exc}", 6000)
+
+    def _cmd_add_sensors(self) -> None:
+        """Wizard: source → columns → markers → history; one undo step for everything."""
+        from bimap.engine.sensors import apply_sensors, build_data_source
+        from bimap.ui.dialogs.sensor_wizard import SensorWizard
+
+        pre = {eid for et, eid in getattr(self._canvas._interaction, "multi_selected", [])
+               if et == "keypoint"}
+        if self._selected and self._selected[0] == "keypoint":
+            pre.add(self._selected[1])
+        wiz = SensorWizard(list(self._project.keypoints), pre, parent=self)
+        if wiz.exec() != QDialog.DialogCode.Accepted:
+            return
+        spec = wiz.spec()
+        try:
+            ds = build_data_source(spec)
+        except ValueError as exc:
+            QMessageBox.warning(self, t("Add sensors"), str(exc))
+            return
+        from bimap.secrets import move_connection_secrets
+        move_connection_secrets(ds)     # keep passwords and tokens out of the project file
+        changes = apply_sensors(spec, str(ds.id), wiz.assignments(), self._project.keypoints)
+        self._undo_stack.beginMacro(t("Add sensors"))
+        try:
+            self._add_data_source_from_model(ds)
+            for old, new in changes:
+                self._undo_stack.push(EditKeypointCommand(
+                    self._project, old, new, self._notify_canvas))
+        finally:
+            self._undo_stack.endMacro()
+        self.statusBar().showMessage(
+            t("{n} markers connected to '{name}'.").format(n=len(changes), name=ds.name), 6000)
+
+    def _open_sensor_history(self, keypoint_id: str) -> None:
+        from bimap.engine.sensors import sensors_of
+        from bimap.ui.dialogs.sensor_history_dialog import SensorHistoryDialog
+        kp = self._find_element("keypoint", keypoint_id)
+        refs = sensors_of(kp, self._project.data_sources) if kp else []
+        if not refs:
+            QMessageBox.information(
+                self, t("Sensor history"),
+                t("This marker has no sensor. Use External Data → Add sensors…"))
+            return
+        SensorHistoryDialog(kp.name or t("Marker"), refs, self).exec()
 
     def _fit_canvas_to_rows(self, rows: list) -> None:
         """Fit the canvas viewport to the bounding box of geo-coded rows."""
@@ -2578,8 +3590,7 @@ class MainWindow(QMainWindow):
                     self._delete_element(etype, eid)
             case "edit":
                 self._on_element_selected(etype, eid)
-                self._props_dock.show()
-                self._props_dock.raise_()
+                self._hub.show_section("inspector")
                 if etype == "zone":
                     self._canvas.set_tool(ToolMode.EDIT_VERTICES)
                     self._canvas._interaction.set_vertex_edit_zone(eid)
@@ -2587,6 +3598,14 @@ class MainWindow(QMainWindow):
                         t("Drag vertices; double-click a segment to add one; select a vertex and press Delete to remove it."),
                         6000,
                     )
+            case "move_label":
+                zone = self._find_element("zone", eid)
+                if zone:
+                    self._on_element_selected(etype, eid)
+                    self._props_panel.show_label_tab()
+                    self._canvas.start_move_label(zone)
+                    self.statusBar().showMessage(
+                        t("Drag to move the label. Press Esc to finish."))
             case "move":
                 self._canvas.set_tool(ToolMode.MOVE_ELEMENT)
                 self._canvas._interaction.start_move_element(etype, eid)
@@ -2601,6 +3620,8 @@ class MainWindow(QMainWindow):
                     dlg.exec()
             case "open_extension":
                 self._open_ext_viewer(etype, eid)
+            case "sensor_history":
+                self._open_sensor_history(eid)
             case "edit_info":
                 element = self._find_element(etype, eid)
                 if element and hasattr(self._project, "form_designs"):
@@ -2610,8 +3631,10 @@ class MainWindow(QMainWindow):
                     ]
                     if not applicable:
                         return
-                    chosen_form = applicable[0]
-                    if len(applicable) > 1:
+                    own = next((fd for fd in self._project.form_designs
+                                if str(fd.id) == getattr(element, "form_design_id", "")), None)
+                    chosen_form = own or applicable[0]
+                    if own is None and len(applicable) > 1:
                         names = [fd.name for fd in applicable]
                         name, ok = QInputDialog.getItem(
                             self, t("Edit Info"), t("Select form:"), names, 0, False
@@ -2662,8 +3685,7 @@ class MainWindow(QMainWindow):
             cmd = RemoveMultipleCommand(self._project, items, self._refresh_all)
             self._undo_stack.push(cmd)
         elif clicked == btn_zone and lasso_zone is not None:
-            cmd = AddZoneCommand(self._project, lasso_zone, self._refresh_all)
-            self._undo_stack.push(cmd)
+            self._add_new_element(AddZoneCommand, lasso_zone, self._refresh_all)
             self._on_element_selected("zone", str(lasso_zone.id))
 
     def _on_selection_box(self, items: list) -> None:
@@ -2676,14 +3698,8 @@ class MainWindow(QMainWindow):
             self._on_element_selected("", "")
 
     def _on_network_status_changed(self, is_online: bool) -> None:
-        if is_online:
-            self._net_label.setText("🌐 Online")
-            self._net_label.setStyleSheet("")
-            self._refresh_tiles_btn.setVisible(False)
-        else:
-            self._net_label.setText("📦 Offline")
-            self._net_label.setStyleSheet("color: #ff8800; font-weight: bold;")
-            self._refresh_tiles_btn.setVisible(True)
+        self._net_label.set_online(is_online)
+        self._refresh_tiles_btn.setVisible(not is_online)
 
     def _on_element_rotated(self, etype: str, eid: str, degrees: float) -> None:
         """Apply a rotation edit pushed by the Rotate tool (one degree at a time)."""
@@ -2716,6 +3732,16 @@ class MainWindow(QMainWindow):
             self._undo_stack.push(EditZoneCommand(self._project, old, copy.deepcopy(zone), self._notify_canvas))
         # Sync the toolbar spinbox with the arrow-key driven angle
         self._toolbar.set_rotate_angle(degrees)
+
+    def _on_label_moved(self, zone_id: str, offset_x: float, offset_y: float) -> None:
+        """Record a label drag as one undoable zone edit."""
+        zone = self._find_element("zone", zone_id)
+        if not zone:
+            return
+        new = copy.deepcopy(zone)
+        new.label.offset_x, new.label.offset_y = offset_x, offset_y
+        self._undo_stack.push(EditZoneCommand(
+            self._project, copy.deepcopy(zone), new, self._notify_canvas))
 
     def _on_zone_vertices_changed(self, zone_id: str, coordinates: list[LatLon]) -> None:
         zone = self._find_element("zone", zone_id)
@@ -2821,8 +3847,7 @@ class MainWindow(QMainWindow):
             content="Text",
         )
         ann.position = CanvasPosition(x=px.x(), y=px.y(), width=120, height=40)
-        cmd = AddAnnotationCommand(self._project, ann, self._refresh_all)
-        self._undo_stack.push(cmd)
+        self._add_new_element(AddAnnotationCommand, ann, self._refresh_all)
         self._on_element_selected("annotation", str(ann.id))
 
     def _on_layer_element_action(self, action: str, etype: str, eid: str) -> None:
@@ -2838,7 +3863,7 @@ class MainWindow(QMainWindow):
                     lat = element.coordinates[0].lat
                     lon = element.coordinates[0].lon
                 if lat is not None and lon is not None:
-                    self._canvas.set_viewport(lat, lon, self._project.map_state.zoom)
+                    self._canvas.set_viewport(lat, lon, self._canvas.zoom)
             case "edit" | "remove":
                 self._on_context_action(action, etype, eid)
             case "update":
@@ -2846,17 +3871,31 @@ class MainWindow(QMainWindow):
                 if element and getattr(element, "data_binding", None):
                     self._refresh_manager.refresh_now(str(element.data_binding.source_id))
 
-    def _on_element_layer_changed(self, etype: str, eid: str, new_layer: str) -> None:
-        """Move an element to a different layer after drag-drop in the layers panel."""
-        element = self._find_element(etype, eid)
-        if element:
-            element.layer = new_layer
-            # Keep hidden metadata attrs in sync with the new layer value.
-            if etype == "zone":
-                _update_zone_derived_attrs(element)
-            self._project.mark_modified()
-            self._layers_panel.refresh(self._project)
-            self._canvas.update()
+    def _on_elements_layer_changed(self, items: list, new_layer: str) -> None:
+        """Move ``(type, id)`` elements to another layer in one undo step."""
+        changes: dict = {}
+        count = 0
+        for etype, attr in (("zone", "zones"), ("keypoint", "keypoints"),
+                            ("annotation", "annotations")):
+            ids = {eid for kind, eid in items if kind == etype}
+            if not ids:
+                continue
+            elements = copy.deepcopy(getattr(self._project, attr))
+            moved = [e for e in elements if str(e.id) in ids and e.layer != new_layer]
+            if not moved:
+                continue
+            for element in moved:
+                element.layer = new_layer
+            changes[attr] = elements
+            count += len(moved)
+        if not changes:
+            return
+        self._push_lists(changes, t("Move to layer"))
+        self._layers_panel.expand_layer(new_layer)
+        message = t("Moved {n} element(s) to layer '{layer}'.").format(n=count, layer=new_layer)
+        if not self._project.layer_visible(new_layer):
+            message += " " + t("That layer is hidden.")
+        self.statusBar().showMessage(message, 5000)
 
     # ── Element helpers ────────────────────────────────────────────────────────
 
@@ -2927,26 +3966,52 @@ class MainWindow(QMainWindow):
             except (AttributeError, ValueError):
                 pass
 
+    def _on_keynote_selected(self, kp_id: str) -> None:
+        """A row was picked in the markers list: centre on it and select it."""
+        self._on_layer_element_action("go_to", "keypoint", kp_id)
+        element = self._find_element("keypoint", kp_id)
+        if element is not None and self._selected != ("keypoint", kp_id):
+            # Same as a map click, but without switching the dock away from
+            # the markers list the user is working in.
+            self._selected = ("keypoint", kp_id)
+            self._palette_panel.set_selected_keypoint(element)
+            self._props_panel.show_element(element, "keypoint")
+            self._layers_panel.select_element("keypoint", kp_id)
+            self._canvas.select_element("keypoint", kp_id)
+        self.statusBar().showMessage(t("Double-click a point to edit it."), 4000)
+
+    def _renumber_keynotes(self) -> None:
+        """Number the already-numbered markers 1..n in their current order
+        (closes gaps and fixes duplicates) as one undo step."""
+        keypoints = copy.deepcopy(self._project.keypoints)
+        numbered = sorted(
+            (k for k in keypoints if k.keynote_number is not None),
+            key=lambda k: k.keynote_number)  # sort is stable: ties keep map order
+        changed = False
+        for n, kp in enumerate(numbered, start=1):
+            if kp.keynote_number != n:
+                kp.keynote_number = n
+                changed = True
+        if changed:
+            self._push_lists({"keypoints": keypoints}, t("Renumber markers"))
+
+    def _set_keynote(self, kp_id: str, number: int | None) -> None:
+        keypoints = copy.deepcopy(self._project.keypoints)
+        kp = next((k for k in keypoints if str(k.id) == kp_id), None)
+        if kp is None or kp.keynote_number == number:
+            return
+        kp.keynote_number = number
+        self._push_lists({"keypoints": keypoints}, t("Number marker"))
+
     def _assign_keynote(self, kp_id: str) -> None:
-        existing = {k.keynote_number for k in self._project.keypoints
-                    if k.keynote_number is not None}
+        existing = {k.keynote_number for k in self._project.keypoints}
         next_num = 1
         while next_num in existing:
             next_num += 1
-        kp = self._find_element("keypoint", kp_id)
-        if kp:
-            kp.keynote_number = next_num
-            self._project.mark_modified()
-            self._keynotes_panel.refresh(self._project)
-            self._canvas.update()
+        self._set_keynote(kp_id, next_num)
 
     def _clear_keynote(self, kp_id: str) -> None:
-        kp = self._find_element("keypoint", kp_id)
-        if kp:
-            kp.keynote_number = None
-            self._project.mark_modified()
-            self._keynotes_panel.refresh(self._project)
-            self._canvas.update()
+        self._set_keynote(kp_id, None)
 
     def _confirm_discard(self) -> bool:
         if self._undo_stack.isClean():

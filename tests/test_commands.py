@@ -93,6 +93,17 @@ class TestKeypointCommands:
         cmd.undo()
         assert len(project.keypoints) == 1
 
+    def test_remove_undo_restores_position(self, project):
+        kps = [Keypoint(lat=float(i), lon=0.0) for i in range(3)]
+        project.keypoints.extend(kps)
+        cmd = RemoveKeypointCommand(project, kps[0].id)
+        cmd.redo()
+        cmd.undo()
+        assert [k.id for k in project.keypoints] == [k.id for k in kps]
+        cmd.redo()
+        cmd.undo()
+        assert project.keypoints[0].id == kps[0].id
+
 
 class TestAnnotationCommands:
     def test_add_redo_undo(self, project):

@@ -9,6 +9,7 @@
 
 import sys
 from pathlib import Path
+import fontawesomefree
 
 ROOT = Path(SPECPATH).parent          # repo root (one level up from installer/)
 
@@ -21,8 +22,11 @@ a = Analysis(
         (str(ROOT / "bimap_splash.png"),               "."),
         (str(ROOT / "src" / "bimap" / "ui" / "dark_theme.qss"), "bimap/ui"),
         (str(ROOT / "manual"), "manual"),
+        (str(Path(fontawesomefree.__file__).parent / "static" / "fontawesomefree" / "webfonts" / "fa-solid-900.ttf"),
+         "fontawesomefree/static/fontawesomefree/webfonts"),
     ],
     hiddenimports=[
+        "fontawesomefree",
         # PyQt6 extras that the hook may miss
         "PyQt6.sip",
         "PyQt6.QtPrintSupport",

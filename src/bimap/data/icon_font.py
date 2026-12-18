@@ -91,6 +91,6 @@ def _load_bundled_font_family() -> str | None:
             _font_family = families[0] if families else ""
         else:
             _font_family = ""
-    except (OSError, TypeError):
+    except (OSError, TypeError, ImportError):
         _font_family = ""
     return _font_family or None
